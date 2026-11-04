@@ -18,7 +18,6 @@ import {
   filtrarFilas,
   hayDrift,
   cierresSinAsignar,
-  skusSinPagar,
   huecosDelMes,
   limitesDeCorte,
   mesAnterior,
@@ -520,19 +519,6 @@ describe("cierresSinAsignar", () => {
     expect(cierresSinAsignar(sin)).toHaveLength(1);
     const con = fila("8", [pago("e1", "2026-08-01", "2026-08-07", "ok", { dias_asignados: ["2026-07-31"] })], { huecos });
     expect(cierresSinAsignar(con)).toHaveLength(0);
-  });
-});
-
-describe("skusSinPagar", () => {
-  it("cuenta solo las semanas sin pagar que caen en lo que se ve", () => {
-    const skus = [
-      { ini: "2026-07-18", fin: "2026-07-24", comision: 491.25, pago_id: null },
-      { ini: "2026-07-25", fin: "2026-07-31", comision: 426, pago_id: "x" },
-      { ini: "2026-08-08", fin: "2026-08-14", comision: 396.75, pago_id: null }
-    ];
-    const f = fila("9", [], { skus });
-    expect(skusSinPagar(f, "2026-07-01", "2026-07-31")).toEqual({ n: 1, comision: 491.25 });
-    expect(skusSinPagar(f, "2026-09-01", "2026-09-30")).toEqual({ n: 0, comision: 0 });
   });
 });
 

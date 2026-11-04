@@ -66,8 +66,6 @@ def bq(monkeypatch):
             return diario
         if "días de cierre" in nombre:
             return [{"fecha": r["fecha"], "comision": r["comision"]} for r in diario]
-        if "4 SKUs" in nombre:
-            return []
         if "detalle por producto" in nombre:
             return [
                 {"cedis": "Norte", "oficina": "0023", "tipo_venta": "VTA EN RUTA", "matnr": "1", "descripcion": "A",
@@ -87,7 +85,6 @@ def bq(monkeypatch):
     svc._CACHE.clear()
     svc._ANIO_CACHE.clear()
     svc._CRUDO_CACHE.clear()
-    svc._SKUS_CACHE.clear()
     svc._COBERTURA_CACHE.clear()
     monkeypatch.setattr(estado, "_store", estado.MemoriaStore())
     return llamadas
@@ -650,79 +647,6 @@ def test_consolidar_lo_que_cuadra_tambien_vale_para_un_rango_de_semanas(bq):
     assert r["consolidados"] == 2
 
 
-# ─── 4 SKUs de Botana ────────────────────────────────────────────────────
-
-
-def _con_skus(monkeypatch, monto=300.0, dia=1):
-    """Los cobros del día `dia` incluyen `monto` de los 4 SKUs (la consulta los trae aparte en `comision_4sku`)."""
-    original = svc.run_query
-
-    def fake(sql, nombre, parametros=None):
-        filas = original(sql, nombre, parametros)
-        if "cobros diarios" in nombre:
-            # la consulta principal deja fuera los 4 SKUs: esos `monto` ya no vienen en el día
-            return [{**r, "comision": r["comision"] - (monto if r["fecha"] == D0 + timedelta(days=dia) else 0.0)} for r in filas]
-        if "4 SKUs" in nombre:
-            return [{"sociedad": "DBC", "comisionista_id": LIFNR, "division_code": "H", "fecha": D0 + timedelta(days=dia), "comision_4sku": monto}]
-        return filas
-
-    monkeypatch.setattr(svc, "run_query", fake)
-
-
-def test_los_4_skus_se_separan_del_calculado_y_se_mueven_a_otro_pago(bq, monkeypatch):
-    _con_docs(monkeypatch, [_doc(1, 0, 3, _suma(0, 2) - 300.0), _doc(2, 4, 6, _suma(4, 6) + 300.0)])
-    _con_skus(monkeypatch)
-    v = svc.build_fila(mes="2026-07", sociedad="DBC", comisionista_id=LIFNR, division_code="H")
-    assert _fila(v)[PAGO1]["estado"] == "ok" and _fila(v)[PAGO2]["diferencia"] == -300.0
-    (semana,) = v["fila"]["skus"]
-    assert semana["comision"] == 300.0 and semana["pago_id"] is None
-    nuevo = svc.mover_skus(mes="2026-07", key=KEY, bloques_ini=[date.fromisoformat(semana["ini"])], pago_id=PAGO2, version=0, usuario="ana")
-    b = _fila(nuevo)[PAGO2]
-    assert b["estado"] == "ok" and b["skus_incluidos"][0]["comision"] == 300.0
-    assert nuevo["fila"]["skus"][0]["pago_id"] == PAGO2
-    assert svc.build_historial(key=KEY)["eventos"][0]["tipo"] == "mover_skus"
-    # devolverla: vuelve a quedar sin pagar
-    otra = svc.mover_skus(mes="2026-07", key=KEY, bloques_ini=[date.fromisoformat(semana["ini"])], pago_id=None, version=1, usuario="ana")
-    assert otra["fila"]["skus"][0]["pago_id"] is None and _fila(otra)[PAGO2]["diferencia"] == -300.0
-
-
-def test_mover_4_skus_a_un_pago_consolidado_se_rechaza(bq, monkeypatch):
-    _con_docs(monkeypatch, [_doc(1, 0, 3, _suma(0, 2) - 300.0), _doc(2, 4, 6, _suma(4, 6))])
-    _con_skus(monkeypatch)
-    svc.consolidar(mes="2026-07", key=KEY, pago_id=PAGO2, version=0, usuario="ana")
-    with pytest.raises(ErrorCorte) as e:
-        svc.mover_skus(mes="2026-07", key=KEY, bloques_ini=[date(2026, 6, 27)], pago_id=PAGO2, version=1, usuario="ana")
-    assert e.value.codigo == "corte_congelado"
-
-
-def test_el_export_de_los_4_skus_solo_va_en_el_pago_que_incluye_esa_semana(bq, monkeypatch):
-    original = svc.run_query
-    filas = [
-        {**_fila_cobro(date(2026, 7, 1), "BO", 100.0), "matnr": "17126"},
-        {**_fila_cobro(date(2026, 7, 1), "BO", 40.0), "matnr": "0000017401"},
-        {**_fila_cobro(date(2026, 7, 1), "BO", 25.0), "matnr": "20000"},
-        {**_fila_cobro(date(2026, 7, 8), "BO", 70.0), "matnr": "17630"},
-    ]
-
-    def fake(sql, nombre, parametros=None):
-        if "detalle diario del pago" in nombre:
-            return filas
-        if "detalle de factura del pago" in nombre:
-            return []
-        return original(sql, nombre, parametros)
-
-    monkeypatch.setattr(svc, "run_query", fake)
-    sin = svc.build_export_pago(sociedad="DBC", comisionista_id=LIFNR, division_code="BO", ini=date(2026, 7, 1), fin=date(2026, 7, 3))
-    assert [r["matnr"] for r in sin["diario"]] == ["20000"]
-    con = svc.build_export_pago(sociedad="DBC", comisionista_id=LIFNR, division_code="BO", ini=date(2026, 7, 8), fin=date(2026, 7, 10),
-                                skus=[(date(2026, 6, 27), date(2026, 7, 3))])
-    assert sorted((r["matnr"], r["asignacion"]) for r in con["diario"]) == [
-        ("0000017401", "4 SKUs de la semana 2026-06-27 a 2026-07-03"),
-        ("17126", "4 SKUs de la semana 2026-06-27 a 2026-07-03"),
-    ]
-    assert {(p["semana"], p["periodo_fin"]) for p in con["productos"]} == {("2026-06-27", "2026-07-03")}
-
-
 def test_las_lineas_del_pedido_se_comparan_con_el_calculado_por_familia_solo_en_botana(bq, monkeypatch):
     original = svc.run_query
     cobros = [
@@ -745,11 +669,12 @@ def test_las_lineas_del_pedido_se_comparan_con_el_calculado_por_familia_solo_en_
     monkeypatch.setattr(svc, "run_query", fake)
     arg = dict(sociedad="DBC", comisionista_id=LIFNR, division_code="BO", docs=["DBC|2026|7"], ini=date(2026, 7, 18), fin=date(2026, 7, 24))
     r = svc.build_lineas_pago(**arg)
-    # el SKU diferido (17126) no cuenta mientras su semana no se incluya
+    # el 17126 es de los 4 SKUs: antes del 22-ago no genera comisión y no cuenta en el calculado
     assert [(x["linea"], x["pagado"], x["calculado"], x["diferencia"]) for x in r["lineas"]] == [
         ("01", 598.0, 600.0, 2.0), ("02", 41.0, 40.0, -1.0), ("03", 30.0, 30.0, 0.0)]
-    r = svc.build_lineas_pago(**arg, skus=[(date(2026, 7, 18), date(2026, 7, 24))])
-    assert r["lineas"][1]["calculado"] == 65.0
+    # desde el 22-ago los 4 SKUs cuentan normal
+    r = svc.build_lineas_pago(**{**arg, "ini": date(2026, 8, 22), "fin": date(2026, 8, 28)}, )
+    assert r["lineas"][1]["calculado"] == 0.0  # los cobros del ejemplo son de julio, fuera de esa ventana
     assert svc.build_lineas_pago(**{**arg, "division_code": "H"}) == {"lineas": []}
 
 
@@ -762,8 +687,8 @@ def test_el_total_del_ano_junta_pagado_y_calculado_por_sociedad_y_division(bq, m
             return [{"sociedad": "DBC", "division_code": "BO", "pagado": 600.0},
                     {"sociedad": "PAN", "division_code": "H", "pagado": 1000.0}]
         if "calculado del año" in nombre:
-            return [{"sociedad": "DBC", "division_code": "BO", "calculado": 650.0, "skus": 80.0},
-                    {"sociedad": "DBC", "division_code": "H", "calculado": 0.0, "skus": 0.0}]
+            return [{"sociedad": "DBC", "division_code": "BO", "calculado": 650.0},
+                    {"sociedad": "DBC", "division_code": "H", "calculado": 0.0}]
         return original(sql, nombre, parametros)
 
     monkeypatch.setattr(svc, "run_query", fake)
@@ -772,7 +697,6 @@ def test_el_total_del_ano_junta_pagado_y_calculado_por_sociedad_y_division(bq, m
         {"sociedad": "DBC", "division_code": "BO", "pagado": 600.0, "calculado": 650.0},
         {"sociedad": "PAN", "division_code": "H", "pagado": 1000.0, "calculado": 0.0},
     ]
-    assert r["skus_apartados"] == 80.0
     assert client.post("/v1/comisionesbi/cortes/anio", json={"anio": 1999}).status_code == 422
 
 
@@ -854,3 +778,12 @@ def test_una_cache_vencida_entrega_lo_guardado_y_se_renueva_aparte():
         time.sleep(0.02)
     assert cache[("k",)][1] == "valor2"
 
+
+
+
+def test_los_4_skus_de_botana_no_generan_comision_antes_del_22_de_agosto(bq):
+    # la regla vive en las consultas: antes del 22-ago salen del calculado; desde el 22 cuentan normal
+    assert svc.SKUS_SIN_COMISION == ("17126", "17401", "17402", "17630")
+    assert svc.SKUS_SIN_COMISION_ANTES_DE == date(2026, 8, 22)
+    for sql in (svc._DIARIO_SQL, svc._ANIO_CALCULADO_SQL):
+        assert "fecha < DATE '2026-08-22'" in sql and "'17126'" in sql and "'17630'" in sql

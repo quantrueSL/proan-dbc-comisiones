@@ -25,7 +25,6 @@ import {
   calculadoPorParte,
   cortesMovidos,
   describirCierre,
-  describirSkus,
   describirMovimiento,
   diasQueCambian,
   elementosDeLinea,
@@ -242,12 +241,6 @@ function describirEvento(e: CortesEvento): string {
       return `comentó: “${e.detalle?.texto ?? ""}”`;
     case "borrar_comentario":
       return "borró un comentario";
-    case "mover_skus": {
-      const semanas = (e.detalle?.bloques ?? "").split(",").filter(Boolean).map(fechaCorta).join(", ");
-      return e.detalle?.destino
-        ? `movió a este pago los 4 SKUs de las semanas del ${semanas}`
-        : `dejó sin pagar los 4 SKUs de las semanas del ${semanas}`;
-    }
     case "asignar_dias":
       return e.detalle?.dias ? `asignó los días de cierre ${e.detalle.dias.split(",").map(fechaCorta).join(", ")}` : "quitó los días de cierre asignados";
     default:
@@ -289,7 +282,6 @@ export function CortesPanel({
   const [comentario, setComentario] = useState("");
   // Días de cierre de mes que la persona marcó para incluirlos en este pago.
   const [diasElegidos, setDiasElegidos] = useState<string[]>([]);
-  const [skusElegidos, setSkusElegidos] = useState<string[]>([]);
   const temporizador = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ultimaFecha = useRef<{ izqId: string; fecha: string } | null>(null);
 
@@ -338,7 +330,7 @@ export function CortesPanel({
   // Botana: lo pagado por línea del pedido contra lo calculado por familia; se vuelve a pedir si cambia lo que el pago incluye.
   const lineasKey =
     pago?.ini && pago.fin && filaResumen.division_code === "BO"
-      ? JSON.stringify([pago.pago_id, pago.ini, pago.fin, pago.dias_asignados ?? [], (pago.skus_incluidos ?? []).map((b) => b.ini)])
+      ? JSON.stringify([pago.pago_id, pago.ini, pago.fin, pago.dias_asignados ?? []])
       : null;
   useEffect(() => {
     setLineasPago(null);
@@ -351,8 +343,7 @@ export function CortesPanel({
       docs: pago.docs,
       ini: pago.ini,
       fin: pago.fin,
-      dias: pago.dias_asignados ?? [],
-      skus: (pago.skus_incluidos ?? []).map(({ ini, fin }) => ({ ini, fin }))
+      dias: pago.dias_asignados ?? []
     })
       .then((r) => vigente && setLineasPago(r))
       .catch(() => vigente && setLineasPago(null));
@@ -408,7 +399,6 @@ export function CortesPanel({
         setDatos(payload);
         setHistorial(null);
         setDiasElegidos([]);
-        setSkusElegidos([]);
         onFilaActualizada(payload.fila);
         if (mensajeExito) onAccionHecha(mensajeExito, payload.fila, avanzar);
         return true;
@@ -512,8 +502,7 @@ export function CortesPanel({
         division_code: filaResumen.division_code,
         ini: pago.ini,
         fin: pago.fin,
-        dias: pago.dias_asignados ?? [],
-        skus: (pago.skus_incluidos ?? []).map(({ ini, fin }) => ({ ini, fin }))
+        dias: pago.dias_asignados ?? []
       });
       // Lo que se tocó a mano en este pago, del historial de la fila (de lo más viejo a lo más nuevo).
       const hist = await pedir<CortesHistorialResponse>("/api/comisionesbi/cortes/editar/historial", {
@@ -587,8 +576,6 @@ export function CortesPanel({
   const huecosCierreOrdenados = [...huecosCierre].sort((a, b) => diasDeDistancia(a) - diasDeDistancia(b));
   const diasPropios = pago.dias_asignados ?? [];
   const asignadosAOtros = new Set(filaActual.pagos.filter((p) => p.pago_id !== pago.pago_id).flatMap((p) => p.dias_asignados ?? []));
-  const semanasSkus = filaActual.skus ?? [];
-  const sumaSkusElegida = semanasSkus.filter((b) => skusElegidos.includes(b.ini)).reduce((t, b) => t + b.comision, 0);
   const sumaElegida = diasElegidos.reduce((t, d) => t + (dias.get(d) ?? 0), 0);
   const alternarDia = (d: string) => setDiasElegidos((previos) => (previos.includes(d) ? previos.filter((x) => x !== d) : [...previos, d].sort()));
   /** Los pagos consolidados a cada lado de un corte (uno o los dos). */
@@ -1020,11 +1007,7 @@ export function CortesPanel({
                     </div>
                     <h3>
                       Sugerencia:{" "}
-                      {sugerencia.tipo === "cierre"
-                        ? describirCierre(sugerencia)
-                        : sugerencia.tipo === "skus"
-                          ? describirSkus(sugerencia, filaActual.skus ?? [])
-                          : cortesMovidos(sugerencia).map(describirMovimiento).join(" y ")}
+                      {sugerencia.tipo === "cierre" ? describirCierre(sugerencia) : cortesMovidos(sugerencia).map(describirMovimiento).join(" y ")}
                     </h3>
                     <div className="cortes-antes-despues">
                       {sugerencia.afectados.map((a) => (
@@ -1044,12 +1027,7 @@ export function CortesPanel({
                           onClick={() =>
                             void editar(
                               "aplicar",
-                              {
-                                pago_id: pago.pago_id,
-                                cambios: sugerencia.cambios,
-                                dias: sugerencia.dias_asignar ?? [],
-                                bloques: sugerencia.bloques_asignar ?? []
-                              },
+                              { pago_id: pago.pago_id, cambios: sugerencia.cambios, dias: sugerencia.dias_asignar ?? [] },
                               "Sugerencia aplicada."
                             )
                           }
@@ -1187,93 +1165,6 @@ export function CortesPanel({
                 </div>
               ) : null}
 
-              {(filaActual.skus ?? []).length ? (
-                <div className="cortes-bloque">
-                  <div className="cortes-caja">
-                    <h3>4 SKUs de Botana</h3>
-                    <p className="hydro-muted">
-                      Hasta agosto estos 4 materiales no se pagaron en su semana. Marca las semanas que este pago sí incluyó y verás cómo se reduce la diferencia.
-                    </p>
-                    <div className="cortes-skus">
-                      {semanasSkus.map((b) => {
-                        const aqui = b.pago_id === pago.pago_id;
-                        const destino = b.pago_id ? filaActual.pagos.find((p) => p.pago_id === b.pago_id) : null;
-                        const elegida = skusElegidos.includes(b.ini);
-                        const editable = puedeEditar && !consolidado;
-                        return (
-                          <div className={`cortes-sku${aqui ? " is-aqui" : ""}${elegida ? " is-elegida" : ""}`} key={b.ini}>
-                            {editable && !aqui ? (
-                              <input
-                                aria-label={`Incluir la semana ${rangoCorto(b.ini, b.fin)}`}
-                                checked={elegida}
-                                disabled={!puedeActuar}
-                                onChange={() => setSkusElegidos((l) => (l.includes(b.ini) ? l.filter((x) => x !== b.ini) : [...l, b.ini]))}
-                                type="checkbox"
-                              />
-                            ) : (
-                              <span />
-                            )}
-                            <b>{rangoCorto(b.ini, b.fin)}</b>
-                            <span>{pesos(b.comision)}</span>
-                            <small>
-                              {aqui
-                                ? "En este pago"
-                                : !b.pago_id
-                                  ? "Sin pagar"
-                                  : destino?.ini && destino.fin
-                                    ? `En el pago ${rangoCorto(destino.ini, destino.fin)}`
-                                    : "En otro pago"}
-                            </small>
-                            {editable && aqui ? (
-                              <button
-                                className="cortes-ir"
-                                disabled={!puedeActuar}
-                                onClick={() =>
-                                  void editar("mover-skus", { bloques_ini: [b.ini], pago_id: null }, "Semana de 4 SKUs quitada de este pago.", false)
-                                }
-                                type="button"
-                              >
-                                Quitar
-                              </button>
-                            ) : (
-                              <span />
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                    {skusElegidos.length ? (
-                      <>
-                        <p>
-                          Marcaste {skusElegidos.length} semana(s), {pesos(sumaSkusElegida)}. La diferencia pasa de{" "}
-                          <b>{textoDiferencia(pago.diferencia)}</b> a <b>{textoDiferencia((pago.diferencia ?? 0) + sumaSkusElegida)}</b>.
-                        </p>
-                        <div className="cortes-acciones">
-                          <button
-                            className="cortes-boton is-primario"
-                            disabled={!puedeActuar}
-                            onClick={() =>
-                              void editar(
-                                "mover-skus",
-                                { bloques_ini: skusElegidos, pago_id: pago.pago_id },
-                                "Semanas de 4 SKUs incluidas en este pago.",
-                                false
-                              )
-                            }
-                            type="button"
-                          >
-                            Incluir en este pago
-                          </button>
-                          <button className="cortes-boton" onClick={() => setSkusElegidos([])} type="button">
-                            Limpiar
-                          </button>
-                        </div>
-                      </>
-                    ) : null}
-                  </div>
-                </div>
-              ) : null}
-
               {pago.estado === "sin" && !pago.sin_calculo && !pendiente ? (
                 <div className="cortes-bloque">
                   <div className="cortes-caja is-error">
@@ -1341,11 +1232,6 @@ export function CortesPanel({
                       : "Consolidar este pago"}
                   </button>
                   <span>{puedeEditar ? "Congela los dos cortes de este pago." : "Solo lectura: tu rol no puede editar los cortes."}</span>
-                  {(pago.skus_propios ?? []).some((b) => !b.pago_id) ? (
-                    <span className="cortes-aviso-skus">
-                      Esta semana tiene {pesos((pago.skus_propios ?? []).filter((b) => !b.pago_id).reduce((t, b) => t + b.comision, 0))} de 4 SKUs sin pagar.
-                    </span>
-                  ) : null}
                 </div>
               )}
 

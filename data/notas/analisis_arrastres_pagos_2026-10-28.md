@@ -56,3 +56,19 @@ Lo generó `scratchpad/plantilla_v5.py` (no está en el repositorio); datos de l
 - La sugerencia por producto (buscar los productos de la ventana cuya comisión suma el faltante) se aprobó como idea, pero NO se implementa todavía.
 - Pendientes con el cliente: SET y tarifa de 20054, 20094 y 20191; si se pagan comisiones en BO47/BO48 (oficinas 0240, 0242, 0280); tarifa de 0227 mayoreo;
   qué hacer con 0112, 0106, 0169 y 0028 (están bajo otro almacén en su archivo); cuánto falta de pagar de los 4 productos de Botana de enero a agosto.
+
+## Decisión sobre los 4 SKUs de Botana (4 nov)
+
+Cliente: antes del 22-ago los 4 SKUs (17126, 17401, 17402, 17630) no generan comisión; desde el 22-ago, cálculo normal. Se quitó la lógica de
+asignar sus semanas a pagos (que se había hecho el 29-oct) y quedó solo la exclusión por fecha de cobro.
+
+Verificación con el Excel de seguimiento (`reportes_proan/folloup_maribel/COMISION VUALA.xlsx`):
+- Columnas SWICH y SWICH ROLL de cada hoja vs. nuestro cálculo con/sin los 4 SKUs (29 comisionistas por semana): enero-julio y 8-21 ago cuadran SIN ellos (nunca con ellos);
+  1-7 ago cuadra CON ellos (rareza por preguntar a Maribel); 22-31 ago no cuadra de ninguna forma (periodo largo con cierre); desde sep, CON ellos.
+- Lo pagado por SAP = total de la semana en su hoja + ANTERIOR (José: 11 de 12 semanas exactas).
+- ANTERIOR por mes (k$): ene 268, feb 182, mar 147, abr 241, may 118, jun 97, jul 128, ago 58, sep 176, oct 80. No hay salto en sep-oct que se parezca a los $922k de comisión de esos
+  SKUs de enero al 21-ago (29 comisionistas, venta $8.06M); 22-31 ago: $33k que vuelven al cálculo normal.
+- Impacto en cortes (Botana, pagos del 22-ago al 18-sep): cuadran 55→68, sugeridos 11→1, sin explicación 43→40.
+
+Hecho: exclusión en la app (`SKUS_SIN_COMISION*`) y en el SQL de origen (D50, ambas ramas). Pendiente: recarga de D50→D60 por el senior y avisar al cliente de que el calculado
+de Botana (enero a 21-ago) baja $922k en todas las pestañas.

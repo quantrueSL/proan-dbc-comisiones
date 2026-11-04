@@ -883,6 +883,9 @@ pago_factura AS (
 --   'oficina sin comisión': oficinas de México (cedis Mexico 1, Mexico 2, Mexico Carlos) y la 0130.
 --   'comisionista de baja': oficinas cuyo único comisionista ya no trabaja en DBC
 --     (Jonathan Espinosa 19603, Irapuato 2; Luis F. Ruiz 20254, Morelia). Incluye su abarrotes.
+--   '4 SKUs sin comisión antes del 22-ago' (cliente, 2026-11): en Botana, los materiales 17126, 17401, 17402 y 17630 no
+--     generan comisión cobrada antes del 22 de agosto de 2026 (el pago semanal de Maribel los excluye; desde el 22 entran
+--     al cálculo normal). Se decide por la fecha de cobro de la factura, igual que el resto de las comisiones cobradas.
 oficinas_baja AS (
   SELECT sociedad, oficina
   FROM `proan-quantrue.D20_DIMENSION.dm_DBC_comisionista`
@@ -897,9 +900,12 @@ marcado AS (
       WHEN t.vkbur = '0130' OR REGEXP_CONTAINS(UPPER(IFNULL(t.cedis, '')), r'^M[EÉ]XICO (1|2|CARLOS)$')
         THEN 'oficina sin comisión'
       WHEN ob.oficina IS NOT NULL THEN 'comisionista de baja'
+      WHEN t.matnr_clean IN ('17126', '17401', '17402', '17630') AND pf.fecha_cobro < DATE '2026-08-22'
+        THEN '4 SKUs sin comisión antes del 22-ago'
     END AS motivo_exclusion
   FROM con_tarifa t
   LEFT JOIN oficinas_baja ob ON ob.sociedad = t.bukrs AND ob.oficina = t.vkbur
+  LEFT JOIN pago_factura pf ON pf.billing_document = t.billing_document
 ),
 excluido AS (
   SELECT * REPLACE (IF(motivo_exclusion IS NULL, tarifa, NULL) AS tarifa)

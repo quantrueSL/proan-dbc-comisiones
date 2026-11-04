@@ -364,12 +364,6 @@ export function huecosDelMes(fila: CortesFila, desde: string, hasta: string): { 
   return { n: hs.length, comision: hs.reduce((s, h) => s + h.comision, 0) };
 }
 
-/** Semanas de los 4 SKUs de Botana que nadie ha incluido en un pago y caen en las semanas que se ven. */
-export function skusSinPagar(fila: CortesFila, desde: string, hasta: string): { n: number; comision: number } {
-  const l = (fila.skus ?? []).filter((b) => !b.pago_id && b.ini <= hasta && b.fin >= desde);
-  return { n: l.length, comision: l.reduce((t, b) => t + b.comision, 0) };
-}
-
 /** Huecos de cierre de mes con comisión que ningún pago de la fila ha incluido todavía. */
 export function cierresSinAsignar(fila: CortesFila): CortesHueco[] {
   const asignados = new Set(fila.pagos.flatMap((p) => p.dias_asignados ?? []));
@@ -458,15 +452,6 @@ export function diasQueCambian(s: CortesSugerencia | null): Set<string> {
     for (let d = desde; d <= hasta; d = sumarDias(d, 1)) dias.add(d);
   }
   return dias;
-}
-
-/** Frase de una sugerencia de 4 SKUs: "incluir los 4 SKUs de 25 jul a 21 ago ($1,556) en este pago". */
-export function describirSkus(s: CortesSugerencia, semanas: { ini: string; fin: string }[]): string {
-  const inis = [...(s.bloques_asignar ?? [])].sort();
-  const fines = inis.map((i) => semanas.find((b) => b.ini === i)?.fin ?? i);
-  const monto = s.afectados.length ? s.afectados[0].diferencia_despues - s.afectados[0].diferencia_antes : null;
-  const cuando = inis.length === 1 ? `de la semana del ${fechaCorta(inis[0])}` : `de las ${inis.length} semanas de ${rangoCorto(inis[0], fines[fines.length - 1])}`;
-  return `incluir los 4 SKUs ${cuando}${monto === null ? "" : ` (${pesos(monto)})`} en este pago`;
 }
 
 /** Frase de una sugerencia de cierre: "incluir el cierre del vie 31 ago ($12,030) en este pago". */

@@ -96,38 +96,26 @@ WHERE (@sociedad IS NULL OR d.sociedad = @sociedad)
 # `division_pago` es la división con la que se paga: Abarrotes de DBC se cobra junto con Huevo.
 _DIVISION_PAGO_SQL = "IF(sociedad = 'DBC' AND division_code = 'A', 'H', division_code)"
 
-# Botana hasta agosto: la comisión de estos 4 materiales no se pagó en su semana (se paga aparte, poco a poco);
-# se separa del cálculo de la semana y cada semana se mueve entera al pago que la pagó.
-SKUS_DIFERIDOS = ("17126", "17401", "17402", "17630")
-SKUS_DIFERIDOS_HASTA = date(2026, 8, 31)
-_ES_SKU_DIFERIDO_SQL = (
+# Botana: estos 4 materiales no generan comisión antes del 22 de agosto de 2026 (el cliente paga el semanal sin ellos hasta
+# el 21; desde el 22 entran al cálculo normal). Se quitan del calculado por fecha de cobro. Si la silver ya los marca como
+# EXCLUIDA (ver `DBC_comisiones_calculadas_cobro.sql`), esta condición no hace nada y se puede borrar.
+SKUS_SIN_COMISION = ("17126", "17401", "17402", "17630")
+SKUS_SIN_COMISION_ANTES_DE = date(2026, 8, 22)
+_ES_SKU_SIN_COMISION_SQL = (
     "(division_code = 'BO' AND LTRIM(matnr, '0') IN ("
-    + ", ".join(f"'{m}'" for m in SKUS_DIFERIDOS)
-    + f") AND fecha <= DATE '{SKUS_DIFERIDOS_HASTA.isoformat()}')"
+    + ", ".join(f"'{m}'" for m in SKUS_SIN_COMISION)
+    + f") AND fecha < DATE '{SKUS_SIN_COMISION_ANTES_DE.isoformat()}')"
 )
 
 _DIARIO_SQL = f"""
 SELECT sociedad, comisionista_id, {_DIVISION_PAGO_SQL} AS division_code, division_code AS origen,
-       fecha, SUM(IF({_ES_SKU_DIFERIDO_SQL}, 0, comision_total)) AS comision
+       fecha, SUM(IF({_ES_SKU_SIN_COMISION_SQL}, 0, comision_total)) AS comision
 FROM {_TABLA_DIARIA}
 WHERE fecha BETWEEN @ini_ext AND @fin_ext
   AND (@sociedad IS NULL OR sociedad = @sociedad)
   AND (@division IS NULL OR {_DIVISION_PAGO_SQL} = @division)
   AND (@comisionista_id IS NULL OR comisionista_id = @comisionista_id)
 GROUP BY 1, 2, 3, 4, 5
-"""
-
-# La comisión diaria de los 4 SKUs de enero al corte, sin importar el rango pedido: una semana de julio se puede mover a un pago de octubre.
-_SKUS_SQL = f"""
-SELECT sociedad, comisionista_id, {_DIVISION_PAGO_SQL} AS division_code, fecha, SUM(comision_total) AS comision_4sku
-FROM {_TABLA_DIARIA}
-WHERE fecha BETWEEN DATE '2026-01-01' AND DATE '{SKUS_DIFERIDOS_HASTA.isoformat()}'
-  AND {_ES_SKU_DIFERIDO_SQL}
-  AND (@sociedad IS NULL OR sociedad = @sociedad)
-  AND (@division IS NULL OR {_DIVISION_PAGO_SQL} = @division)
-  AND (@comisionista_id IS NULL OR comisionista_id = @comisionista_id)
-GROUP BY 1, 2, 3, 4
-HAVING SUM(comision_total) > 0
 """
 
 # Total de comisión por día de todos los comisionistas: de ahí sale el último día con cobros de cada mes.
@@ -235,7 +223,6 @@ def _cache_ttl_seconds() -> int:
 # Cada caché guarda (vence, valor). Vencido, se sigue entregando lo guardado y se renueva en segundo plano: nadie espera a BigQuery
 # por haber pasado unos minutos; solo la primera carga de cada bloque.
 _CRUDO_CACHE: dict[tuple, tuple[float, tuple]] = {}
-_SKUS_CACHE: dict[tuple, tuple[float, list]] = {}
 _COBERTURA_CACHE: dict[tuple, tuple[float, dict]] = {}
 _RENOVANDO: set = set()
 _RENOVANDO_LOCK = threading.Lock()
@@ -317,19 +304,6 @@ def _crudo(ini_ext: date, fin_pago: date, sociedad, division, comisionista_id) -
     return _cacheado(_CRUDO_CACHE, (b_ini, b_fin, sociedad, division, comisionista_id), cargar)
 
 
-def _crudo_skus(sociedad, division, comisionista_id) -> list:
-    """La comisión diaria de los 4 SKUs (enero al corte): no depende del rango, se consulta una vez por filtro."""
-    return _cacheado(
-        _SKUS_CACHE,
-        (sociedad, division, comisionista_id),
-        lambda: run_query(
-            _SKUS_SQL,
-            "la comisión de los 4 SKUs",
-            {"sociedad": ("STRING", sociedad), "division": ("STRING", division), "comisionista_id": ("STRING", comisionista_id)},
-        ),
-    )
-
-
 def _cobertura_cacheada() -> dict:
     return _cacheado(_COBERTURA_CACHE, ("cobertura",), cobertura)
 
@@ -361,7 +335,6 @@ def _datos(mes: "str | tuple[date, date]", sociedad, division, comisionista_id, 
     docs_bloque, diario_bloque = _crudo(ini_ext, fin_ext + timedelta(days=GRACIA_SIN_VENTANA_DIAS), None, None, None)
     docs_bloque = _filtrar_filas(docs_bloque, sociedad, division, comisionista_id)
     diario_bloque = _filtrar_filas(diario_bloque, sociedad, division, comisionista_id)
-    filas_skus = _filtrar_filas(_crudo_skus(None, None, None), sociedad, division, comisionista_id)
     cobertura_datos = _cobertura_cacheada() if con_cobertura else None
     filas_docs = [
         r for r in docs_bloque
@@ -382,7 +355,6 @@ def _datos(mes: "str | tuple[date, date]", sociedad, division, comisionista_id, 
     }
     docs = [DocPago.desde_fila(r) for r in filas_docs]
     suma: dict[tuple, float] = {}
-    suma4: dict[tuple, float] = {}
     partes: dict[FilaKey, dict[str, dict]] = {}
     for r in filas_diario:
         comision = float(r["comision"] or 0.0)
@@ -391,13 +363,9 @@ def _datos(mes: "str | tuple[date, date]", sociedad, division, comisionista_id, 
         origen = r.get("origen") or r["division_code"]
         por_fecha = partes.setdefault(fila_key, {}).setdefault(origen, {})
         por_fecha[r["fecha"]] = por_fecha.get(r["fecha"], 0.0) + comision
-    for r in filas_skus:
-        k = (r["sociedad"], r["comisionista_id"], r["division_code"], r["fecha"])
-        suma4[k] = suma4.get(k, 0.0) + float(r["comision_4sku"] or 0.0)
     diario = [
-        {"sociedad": s, "comisionista_id": c, "division_code": d, "fecha": f, "comision": suma.get((s, c, d, f), 0.0),
-         "comision_4sku": suma4.get((s, c, d, f), 0.0)}
-        for (s, c, d, f) in {*suma, *suma4}
+        {"sociedad": s, "comisionista_id": c, "division_code": d, "fecha": f, "comision": m}
+        for (s, c, d, f), m in suma.items()
     ]
     datos = (ini, fin, docs, diario, nombres, cobertura_datos, partes, info_docs)
     if ttl:
@@ -432,7 +400,6 @@ def _sugerencia_json(s: Sugerencia | None) -> dict | None:
             {"pago_id": c.pago_id, "borde": c.borde, "de": _iso(c.de), "a": _iso(c.a)} for c in s.cambios
         ],
         "dias_asignar": [_iso(d) for d in s.dias_asignar],
-        "bloques_asignar": [_iso(d) for d in s.bloques_asignar],
         "afectados": [
             {
                 "pago_id": a.pago_id,
@@ -446,10 +413,6 @@ def _sugerencia_json(s: Sugerencia | None) -> dict | None:
             for a in s.afectados
         ],
     }
-
-
-def _sku_json(b: dict) -> dict:
-    return {**b, "ini": _iso(b["ini"]), "fin": _iso(b["fin"])}
 
 
 def _pago_json(p: PagoResuelto, info_docs: dict | None = None, doc: DocFila | None = None) -> dict:
@@ -470,8 +433,6 @@ def _pago_json(p: PagoResuelto, info_docs: dict | None = None, doc: DocFila | No
         "estado": p.estado,
         "sin_calculo": p.sin_calculo,
         "dias_asignados": [_iso(d) for d in p.dias_asignados],
-        "skus_incluidos": [_sku_json(b) for b in p.skus_incluidos],
-        "skus_propios": [_sku_json(b) for b in p.skus_propios],
         "drift": p.drift,
         "drift_pagado": p.drift_pagado,
         "comentarios": (doc.comentarios.get(p.pago_id, []) if doc else []),
@@ -554,7 +515,6 @@ def _fila_json(
         # Divisiones que este pago cubre además de la suya (Huevo de DBC paga también Abarrotes).
         "junta_con": list(DIVISIONES_JUNTAS.get((sociedad, division_code), ())),
         "pagos": [_pago_json(p, info_docs, doc) for p in pagos],
-        "skus": [_sku_json(b) for b in fila.skus],
         "huerfanos": _huerfanos(fila, doc, rango),
         "lote": lote or [],
         "huecos": [
@@ -613,14 +573,13 @@ def _num(v):
 _SUMAS_PRODUCTO = ("num_lineas", "cantidad_venta_total", "monto_total", "cantidad_base_total", "comision_total", "lineas_sin_comision")
 
 
-def _productos(diario: list[dict], ini: date, fin: date, bloques: list[tuple[date, date]] | None = None) -> list[dict]:
+def _productos(diario: list[dict], ini: date, fin: date) -> list[dict]:
     """El diario sumado por periodo y producto (la hoja "Conciliación" de la pestaña vigente): la ventana del pago es un
     periodo y cada día de cierre asignado a mano, otro."""
     grupos: dict[tuple, dict] = {}
     for r in diario:
         dia = date.fromisoformat(r["fecha"])
-        bloque = next(((a, b) for a, b in (bloques or ()) if a <= dia <= b), None) if r.get("sku_diferido") else None
-        desde, hasta = bloque or ((ini, fin) if ini <= dia <= fin else (dia, dia))
+        desde, hasta = (ini, fin) if ini <= dia <= fin else (dia, dia)
         llave = (desde, hasta) + tuple(r.get(c) for c in ("division_code", "cedis", "oficina", "tipo_venta", "matnr", "descripcion", "unidad_venta", "unidad_tarifa"))
         g = grupos.setdefault(
             llave,
@@ -633,16 +592,14 @@ def _productos(diario: list[dict], ini: date, fin: date, bloques: list[tuple[dat
 
 
 def build_export_pago(
-    *, sociedad: str, comisionista_id: str, division_code: str | None, ini: date, fin: date, dias: list[date] | None = None,
-    skus: list[tuple[date, date]] | None = None,
+    *, sociedad: str, comisionista_id: str, division_code: str | None, ini: date, fin: date, dias: list[date] | None = None
 ) -> dict:
     """Todo lo que lleva el Excel de UN pago: los cobros de su ventana (más los días de cierre que tenga asignados)
     por producto, por día y por línea de factura, con su división de origen (Huevo y Abarrotes juntos)."""
     asignados = sorted(set(dias or ()))
-    bloques = sorted(set(skus or ()))
     params = {
-        "ini": ("DATE", min([ini, *asignados, *(a for a, _ in bloques)])),
-        "fin": ("DATE", max([fin, *asignados, *(b for _, b in bloques)])),
+        "ini": ("DATE", min([ini, *asignados])),
+        "fin": ("DATE", max([fin, *asignados])),
         "sociedad": ("STRING", sociedad),
         "comisionista_id": ("STRING", comisionista_id),
         "division": ("STRING", division_code),
@@ -652,29 +609,26 @@ def build_export_pago(
         f_factura = pool.submit(run_query, _FACTURA_PAGO_SQL, "el detalle de factura del pago", params)
         diario, factura = f_diario.result(), f_factura.result()
 
-    def es_sku(r: dict, campo: str) -> bool:
+    def sin_comision(r: dict, campo: str) -> bool:
+        """Los 4 SKUs de Botana antes del 22-ago no generan comisión: no van en el detalle del pago."""
         return (
             r.get("division_code") == "BO"
-            and str(r.get("matnr") or "").lstrip("0") in SKUS_DIFERIDOS
-            and r[campo] <= SKUS_DIFERIDOS_HASTA
+            and str(r.get("matnr") or "").lstrip("0") in SKUS_SIN_COMISION
+            and r[campo] < SKUS_SIN_COMISION_ANTES_DE
         )
 
-    def motivo(dia: date, sku: bool) -> str | None:
-        if sku:
-            # Los 4 SKUs solo van con la semana que se movió a este pago, esté o no dentro de su ventana.
-            b = next(((a, z) for a, z in bloques if a <= dia <= z), None)
-            return f"4 SKUs de la semana {b[0].isoformat()} a {b[1].isoformat()}" if b else None
+    def motivo(dia: date) -> str | None:
         if ini <= dia <= fin:
             return "Ventana del pago"
         return "Cierre de mes asignado" if dia in asignados else None
 
     def limpio(r: dict, campo: str) -> dict | None:
-        sku = bool(r.get(campo)) and es_sku(r, campo)
-        m = motivo(r[campo], sku) if r.get(campo) else None
+        if r.get(campo) and sin_comision(r, campo):
+            return None
+        m = motivo(r[campo]) if r.get(campo) else None
         if m is None:
             return None
         salida = {k: _num(v) for k, v in r.items()}
-        salida["sku_diferido"] = sku
         for c in ("fecha", "fecha_cobro"):
             if c in salida:
                 salida[c] = _iso(salida[c])
@@ -689,8 +643,7 @@ def build_export_pago(
         "ini": ini.isoformat(),
         "fin": fin.isoformat(),
         "dias": [_iso(d) for d in asignados],
-        "skus": [{"ini": a.isoformat(), "fin": b.isoformat()} for a, b in bloques],
-        "productos": _productos(diario_p, ini, fin, bloques),
+        "productos": _productos(diario_p, ini, fin),
         "diario": diario_p,
         "factura": factura_p,
     }
@@ -723,14 +676,13 @@ def _familia_botana(descripcion: str | None) -> str:
 
 def build_lineas_pago(
     *, sociedad: str, comisionista_id: str, division_code: str | None, docs: list[str], ini: date, fin: date,
-    dias: list[date] | None = None, skus: list[tuple[date, date]] | None = None,
+    dias: list[date] | None = None,
 ) -> dict:
     """Pagado por línea del pedido contra calculado por familia de producto (solo Botana, que es donde las
-    líneas son familias). El calculado cubre lo mismo que el pago: su ventana, los días de cierre asignados y
-    las semanas de 4 SKUs que incluye."""
+    líneas son familias). El calculado cubre lo mismo que el pago: su ventana y los días de cierre asignados."""
     if division_code != "BO" or not docs:
         return {"lineas": []}
-    asignados, bloques = set(dias or ()), sorted(set(skus or ()))
+    asignados = set(dias or ())
     ids = (list(docs) + [None] * 4)[:4]
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_lineas = pool.submit(
@@ -741,8 +693,8 @@ def build_lineas_pago(
             _FAMILIAS_SQL,
             "el calculado por familia del pago",
             {
-                "ini": ("DATE", min([ini, *asignados, *(a for a, _ in bloques)])),
-                "fin": ("DATE", max([fin, *asignados, *(b for _, b in bloques)])),
+                "ini": ("DATE", min([ini, *asignados])),
+                "fin": ("DATE", max([fin, *asignados])),
                 "sociedad": ("STRING", sociedad),
                 "comisionista_id": ("STRING", comisionista_id),
             },
@@ -751,11 +703,8 @@ def build_lineas_pago(
     calculado: dict[str, float] = {}
     for r in calc:
         dia = r["fecha"]
-        if r["matnr"] in SKUS_DIFERIDOS and dia <= SKUS_DIFERIDOS_HASTA:
-            incluida = any(a <= dia <= b for a, b in bloques)
-        else:
-            incluida = ini <= dia <= fin or dia in asignados
-        if incluida:
+        sin_comision = r["matnr"] in SKUS_SIN_COMISION and dia < SKUS_SIN_COMISION_ANTES_DE
+        if not sin_comision and (ini <= dia <= fin or dia in asignados):
             f = _familia_botana(r["descripcion"])
             calculado[f] = calculado.get(f, 0.0) + float(r["comision"] or 0.0)
     pagado = {r["linea"]: float(r["importe"] or 0.0) for r in lineas}
@@ -775,7 +724,7 @@ def build_lineas_pago(
 
 # Lo pagado y lo calculado del año por sociedad y división, sin resolver pago por pago (rápido). Pagado: los pagos cuya
 # ventana cae en el año (los sin ventana, por la fecha en que se pagaron). Calculado: la comisión de los cobros del año
-# (Abarrotes de DBC dentro de Huevo, y los 4 SKUs de Botana aparte hasta el corte, que no se pagaron en su semana).
+# (Abarrotes de DBC dentro de Huevo; sin los 4 SKUs de Botana antes del 22-ago, que no generan comisión).
 _ANIO_PAGADO_SQL = f"""
 SELECT sociedad, division_code, SUM(pagado) AS pagado
 FROM {_TABLA_PAGO_DOC}
@@ -789,8 +738,7 @@ GROUP BY 1, 2
 
 _ANIO_CALCULADO_SQL = f"""
 SELECT sociedad, {_DIVISION_PAGO_SQL} AS division_code,
-  SUM(IF({_ES_SKU_DIFERIDO_SQL}, 0, comision_total)) AS calculado,
-  SUM(IF({_ES_SKU_DIFERIDO_SQL}, comision_total, 0)) AS skus
+  SUM(IF({_ES_SKU_SIN_COMISION_SQL}, 0, comision_total)) AS calculado
 FROM {_TABLA_DIARIA}
 WHERE EXTRACT(YEAR FROM fecha) = @anio
   AND (@division IS NULL OR {_DIVISION_PAGO_SQL} = @division)
@@ -803,8 +751,7 @@ _ANIO_CACHE: dict[tuple, tuple[float, dict]] = {}
 
 
 def build_anio(*, anio: int, division: str | None = None, comisionista_id: str | None = None) -> dict:
-    """Pagado y calculado del año por sociedad y división (con los mismos filtros de la pantalla), y lo que quedó
-    apartado de los 4 SKUs de Botana. Abarrotes de DBC se paga dentro de Huevo, así que pedir "A" es pedir esa fila."""
+    """Pagado y calculado del año por sociedad y división (con los mismos filtros de la pantalla). Abarrotes de DBC se paga dentro de Huevo, así que pedir "A" es pedir esa fila."""
     sociedad = None
     if division == "A":
         # solo DBC junta Abarrotes con Huevo; PAN no tiene esa división
@@ -825,20 +772,18 @@ def build_anio(*, anio: int, division: str | None = None, comisionista_id: str |
         f_calc = pool.submit(run_query, _ANIO_CALCULADO_SQL, "el calculado del año", params)
         pagado, calculado = f_pagado.result(), f_calc.result()
     filas: dict[tuple, dict] = {}
-    skus = 0.0
     for r in pagado:
         f = filas.setdefault((r["sociedad"], r["division_code"]), {"pagado": 0.0, "calculado": 0.0})
         f["pagado"] += float(r["pagado"] or 0.0)
     for r in calculado:
         f = filas.setdefault((r["sociedad"], r["division_code"]), {"pagado": 0.0, "calculado": 0.0})
         f["calculado"] += float(r["calculado"] or 0.0)
-        skus += float(r["skus"] or 0.0)
     salida = [
         {"sociedad": s, "division_code": d, "pagado": round(v["pagado"], 2), "calculado": round(v["calculado"], 2)}
         for (s, d), v in sorted(filas.items(), key=lambda x: (x[0][0], x[0][1] or ""))
         if v["pagado"] or v["calculado"]
     ]
-    resultado = {"anio": anio, "filas": salida, "skus_apartados": round(skus, 2)}
+    resultado = {"anio": anio, "filas": salida}
     if ttl:
         _ANIO_CACHE[llave] = (time.monotonic() + 5 * ttl, resultado)
     return resultado
@@ -853,8 +798,7 @@ def _vista_fila(mes: str, key: FilaKey, doc: DocFila) -> dict:
     if not pagos:
         return {"mes": mes, "fila": None, "dias": [], "dias_partes": {}}
     dias = {r["fecha"]: r["comision"] for r in diario if (r["sociedad"], r["comisionista_id"], r["division_code"]) == key}
-    serie, serie4 = _series(diario, key)
-    fila = resolver_fila(key, pagos, serie, doc.a_estado(), cierres=cierres, serie4=serie4)
+    fila = resolver_fila(key, pagos, _serie(diario, key), doc.a_estado(), cierres=cierres)
     return {
         "mes": mes,
         "fila": _fila_json(
@@ -916,18 +860,13 @@ def _contexto_edicion(mes: str, key: FilaKey, version: int):
     pagos = agrupar_pagos(docs, cierres=cierres).get(key)
     if not pagos:
         raise ErrorCorte("fila_inexistente", "No hay pagos de esa fila en el rango cargado.")
-    serie, serie4 = _series(diario, key)
-    fila = resolver_fila(key, pagos, serie, doc.a_estado(), cierres=cierres, serie4=serie4)
+    fila = resolver_fila(key, pagos, _serie(diario, key), doc.a_estado(), cierres=cierres)
     return doc, fila
 
 
-def _series(diario: list[dict], key: FilaKey) -> tuple[SerieDiaria, SerieDiaria]:
-    """Comisión diaria de la fila (sin los 4 SKUs diferidos) y la de esos 4 SKUs."""
-    propios = [r for r in diario if (r["sociedad"], r["comisionista_id"], r["division_code"]) == key]
-    return (
-        SerieDiaria({r["fecha"]: r["comision"] for r in propios if r["comision"]}),
-        SerieDiaria({r["fecha"]: r.get("comision_4sku") or 0.0 for r in propios}),
-    )
+def _serie(diario: list[dict], key: FilaKey) -> SerieDiaria:
+    """Comisión diaria de la fila."""
+    return SerieDiaria({r["fecha"]: r["comision"] for r in diario if (r["sociedad"], r["comisionista_id"], r["division_code"]) == key and r["comision"]})
 
 
 def _pago(fila: FilaResuelta, pago_id: str) -> PagoResuelto:
@@ -947,7 +886,7 @@ def _ov_json(overrides: dict, ids=None) -> dict:
 
 def _escribir(
     mes, key, doc, usuario, tipo, *, pago_id, overrides=None, descartadas=None, consolidados=None,
-    consolidados_info=None, dias_asignados=None, comentarios=None, skus_movidos=None, detalle=None,
+    consolidados_info=None, dias_asignados=None, comentarios=None, detalle=None,
 ) -> DocFila:
     """Guarda el nuevo estado de la fila (transacción con la versión que se leyó) y su evento en el historial."""
     nuevo = DocFila(
@@ -958,7 +897,6 @@ def _escribir(
         consolidados_info=doc.consolidados_info if consolidados_info is None else consolidados_info,
         dias_asignados=doc.dias_asignados if dias_asignados is None else dias_asignados,
         comentarios=doc.comentarios if comentarios is None else comentarios,
-        skus_movidos=doc.skus_movidos if skus_movidos is None else skus_movidos,
     )
     cambiados = {
         pid for pid in set(doc.overrides) | set(nuevo.overrides) if doc.overrides.get(pid) != nuevo.overrides.get(pid)
@@ -1006,7 +944,7 @@ def _firma(cambios) -> set:
     }
 
 
-def aplicar_sugerencia(*, mes, key, pago_id, cambios_vistos, version, usuario, dias_vistos=None, bloques_vistos=None) -> dict:
+def aplicar_sugerencia(*, mes, key, pago_id, cambios_vistos, version, usuario, dias_vistos=None) -> dict:
     doc, fila = _contexto_edicion(mes, key, version)
     sugerencia = _pago(fila, pago_id).sugerencia
     if sugerencia is None:
@@ -1015,14 +953,7 @@ def aplicar_sugerencia(*, mes, key, pago_id, cambios_vistos, version, usuario, d
         raise ErrorCorte("sugerencia_distinta", "La sugerencia cambió desde que la viste. Revisa la nueva.")
     if dias_vistos is not None and {_iso(d) for d in dias_vistos} != {_iso(d) for d in sugerencia.dias_asignar}:
         raise ErrorCorte("sugerencia_distinta", "La sugerencia cambió desde que la viste. Revisa la nueva.")
-    if bloques_vistos is not None and {_iso(d) for d in bloques_vistos} != {_iso(d) for d in sugerencia.bloques_asignar}:
-        raise ErrorCorte("sugerencia_distinta", "La sugerencia cambió desde que la viste. Revisa la nueva.")
     descartadas = {k: v for k, v in doc.descartadas.items() if k != pago_id}
-    if sugerencia.tipo == "skus":
-        nuevo = {**doc.skus_movidos, **{ini: pago_id for ini in sugerencia.bloques_asignar}}
-        return _guardar(mes, key, doc, usuario, "aplicar_sugerencia", pago_id=pago_id, skus_movidos=nuevo,
-                        descartadas=descartadas,
-                        detalle={"bloques": ",".join(_iso(d) for d in sugerencia.bloques_asignar)})
     if sugerencia.tipo == "cierre":
         return _guardar(mes, key, doc, usuario, "aplicar_sugerencia", pago_id=pago_id,
                         dias_asignados=fila.con_dias(sugerencia), descartadas=descartadas,
@@ -1069,32 +1000,6 @@ def asignar_dias(*, mes, key, pago_id, dias: list[date], version, usuario) -> di
         nuevo[pago_id] = sorted(set(dias))
     return _guardar(mes, key, doc, usuario, "asignar_dias", pago_id=pago_id, dias_asignados=nuevo,
                     detalle={"dias": ",".join(_iso(d) for d in sorted(set(dias)))})
-
-
-def mover_skus(*, mes, key, bloques_ini: list[date], pago_id: str | None, version, usuario) -> dict:
-    """Mueve las semanas de los 4 SKUs que empiezan en `bloques_ini` al pago dado; sin pago, vuelven a quedar sin pagar."""
-    doc, fila = _contexto_edicion(mes, key, version)
-    inis = sorted(set(bloques_ini))
-    if not inis:
-        raise ErrorCorte("bloque_inexistente", "Elige al menos una semana.")
-    actuales = {}
-    for ini in inis:
-        bloque = next((b for b in fila.skus if b["ini"] == ini), None)
-        if bloque is None:
-            raise ErrorCorte("bloque_inexistente", "Esa semana ya no tiene comisión de los 4 SKUs.")
-        actuales[ini] = bloque["pago_id"]
-    for pid in {pago_id, *actuales.values()} - {None}:
-        if _pago(fila, pid).estado == CONSOLIDADO:
-            raise ErrorCorte("corte_congelado", "El pago está consolidado.")
-    if pago_id and _pago(fila, pago_id).ini is None:
-        raise ErrorCorte("sin_ventana", "El pago no tiene ventana.")
-    nuevo = {k: v for k, v in doc.skus_movidos.items() if k not in inis}
-    if pago_id:
-        nuevo.update({ini: pago_id for ini in inis})
-    origenes = sorted({p for p in actuales.values() if p})
-    return _guardar(mes, key, doc, usuario, "mover_skus", pago_id=pago_id or (origenes[0] if origenes else ""),
-                    skus_movidos=nuevo,
-                    detalle={"bloques": ",".join(i.isoformat() for i in inis), "destino": pago_id or "", "origen": ",".join(origenes)})
 
 
 MAX_COMENTARIO = 1000

@@ -15,7 +15,6 @@ import {
   cierresSinAsignar,
   columnasUnidas,
   totalesCubiertos,
-  skusSinPagar,
   colaDePagos,
   esPendiente,
   etiquetaMes,
@@ -149,10 +148,8 @@ function ResumenAnio({ anio, division, comisionistaId }: { anio: number; divisio
             </tfoot>
           </table>
           <p className="cortes-anio-nota">
-            Diferencia = calculado − pagado, por división en neto: lo de más y lo de menos se compensan.
-            {datos.skus_apartados > 0
-              ? ` El calculado de Botana no incluye ${pesos(datos.skus_apartados)} de los 4 SKUs de enero a agosto, que no se pagaron en su semana. Con ellos, la diferencia sería ${textoDiferencia(dif + datos.skus_apartados)}.`
-              : ""}
+            Diferencia = calculado − pagado, por división en neto: lo de más y lo de menos se compensan. En Botana, los 4 SKUs
+            (17126, 17401, 17402 y 17630) no generan comisión antes del 22 de agosto.
           </p>
         </>
       ) : null}
@@ -162,42 +159,6 @@ function ResumenAnio({ anio, division, comisionistaId }: { anio: number; divisio
 
 function sumaColumnas(a: { n: number; pagado: number; calculado: number }, b: { n: number; pagado: number; calculado: number }) {
   return { n: a.n + b.n, pagado: a.pagado + b.pagado, calculado: a.calculado + b.calculado };
-}
-
-function sumaSkus(l?: { comision: number }[]): number {
-  return (l ?? []).reduce((t, b) => t + b.comision, 0);
-}
-
-/** Botana hasta agosto: lo calculado sin los 4 SKUs y, aparte, lo de los 4 SKUs de esta semana y dónde quedó. */
-function SubcajasSkus({ pago }: { pago: CortesPago }) {
-  const propios = pago.skus_propios ?? [];
-  const deOtras = (pago.skus_incluidos ?? []).filter((b) => !propios.some((p) => p.ini === b.ini));
-  const sinPagar = propios.filter((b) => !b.pago_id);
-  const aqui = propios.filter((b) => b.pago_id === pago.pago_id);
-  const estado = !propios.length
-    ? ""
-    : sinPagar.length === propios.length
-      ? "sin pagar"
-      : aqui.length === propios.length
-        ? "en esta semana"
-        : "movidos";
-  return (
-    <span className="cortes-celda-skus">
-      <span>
-        <em>Resto</em> {pesos((pago.calculado ?? 0) - sumaSkus(pago.skus_incluidos))}
-      </span>
-      {propios.length ? (
-        <span className={`is-skus${sinPagar.length ? " is-pendiente" : ""}`}>
-          <em>4 SKUs</em> {pesos(sumaSkus(propios))} <small>{estado}</small>
-        </span>
-      ) : null}
-      {deOtras.length ? (
-        <span className="is-skus is-recibe">
-          <em>+ 4 SKUs</em> {pesos(sumaSkus(deOtras))} <small>de otras semanas</small>
-        </span>
-      ) : null}
-    </span>
-  );
 }
 
 function etiquetaDivision(fila: DivisionRow): { codigo: string; nombre: string } {
@@ -358,17 +319,6 @@ export function CortesWorkspace({ hoy, initialCatalog, initialError, initialResp
   );
   const ocultas = filasFiltradas.length - visibles.length;
   const totales = useMemo(() => totalesCortes(filasFiltradas, rangoMes.ini, rangoMes.fin), [filasFiltradas, rangoMes]);
-  const skusPendientes = useMemo(
-    () =>
-      filasFiltradas.reduce(
-        (t, f) => {
-          const s = skusSinPagar(f, rangoMes.ini, rangoMes.fin);
-          return { n: t.n + s.n, comision: t.comision + s.comision };
-        },
-        { n: 0, comision: 0 }
-      ),
-    [filasFiltradas, rangoMes]
-  );
   const grupos = useMemo(() => agruparPorComisionista(visibles), [visibles]);
   const lote = useMemo(() => resumenLote(filasFiltradas, rangoMes), [filasFiltradas, rangoMes]);
 
@@ -386,39 +336,21 @@ export function CortesWorkspace({ hoy, initialCatalog, initialError, initialResp
   }, [filas, division, comisionistaId]);
 
   const hayPagosSinVentana = visibles.some((f) => f.pagos.some((p) => p.estado === "sinv"));
-  // Lo que todavía no está asignado a ningún pago: el cierre de fin de mes y los 4 SKUs, de las semanas que se ven.
-  const sinAsignarDe = (f: CortesFila) => ({
-    cierre: cierresSinAsignar(f)
+  // Lo que todavía no está asignado a ningún pago: el cierre de fin de mes de las semanas que se ven.
+  const sinAsignarDe = (f: CortesFila) =>
+    cierresSinAsignar(f)
       .filter((h) => h.ini <= hasta && h.fin >= desde)
-      .reduce((t, h) => t + h.comision, 0),
-    skus: skusSinPagar(f, desde, hasta).comision
-  });
-  const sumaSinAsignar = (lista: CortesFila[]) =>
-    lista.reduce(
-      (t, f) => {
-        const a = sinAsignarDe(f);
-        return { cierre: t.cierre + a.cierre, skus: t.skus + a.skus };
-      },
-      { cierre: 0, skus: 0 }
-    );
+      .reduce((t, h) => t + h.comision, 0);
+  const sumaSinAsignar = (lista: CortesFila[]) => lista.reduce((t, f) => t + sinAsignarDe(f), 0);
   const totalSinAsignar = sumaSinAsignar(visibles);
-  const haySinAsignar = totalSinAsignar.cierre > 0 || totalSinAsignar.skus > 0;
+  const haySinAsignar = totalSinAsignar > 0;
   const columnasSemanas = semanas.length + (hayPagosSinVentana ? 1 : 0);
   const columnas = columnasSemanas + (haySinAsignar ? 1 : 0);
-  const celdaSinAsignar = (a: { cierre: number; skus: number }) =>
-    a.cierre > 0 || a.skus > 0 ? (
-      <>
-        {a.cierre > 0 ? (
-          <span className="is-cierre" title="El cierre de fin de mes que aún no está asignado a ningún pago">
-            Cierre {pesos(a.cierre)}
-          </span>
-        ) : null}
-        {a.skus > 0 ? (
-          <span className="is-skus" title="Comisión de los 4 SKUs de Botana que aún no está incluida en ningún pago">
-            4 SKUs {pesos(a.skus)}
-          </span>
-        ) : null}
-      </>
+  const celdaSinAsignar = (monto: number) =>
+    monto > 0 ? (
+      <span className="is-cierre" title="El cierre de fin de mes que aún no está asignado a ningún pago">
+        Cierre {pesos(monto)}
+      </span>
     ) : (
       "—"
     );
@@ -649,11 +581,6 @@ export function CortesWorkspace({ hoy, initialCatalog, initialError, initialResp
                 cierre mes sin asignar <b>{pesos(totales.cierre.comision)}</b>
               </span>
             ) : null}
-            {skusPendientes.n ? (
-              <span className="cortes-chip is-skus" title="Comisión de los 4 SKUs de Botana de este mes que aún no está incluida en ningún pago">
-                4 SKUs sin pagar <b>{pesos(skusPendientes.comision)}</b>
-              </span>
-            ) : null}
           </div>
           <ResumenAnio anio={Number(mes.slice(0, 4))} comisionistaId={comisionistaId} division={division} />
         </div>
@@ -871,7 +798,6 @@ export function CortesWorkspace({ hoy, initialCatalog, initialError, initialResp
                                       <span className="cortes-celda-fila is-dif">
                                         <em>Dif.</em> <b>{textoDiferencia(pago.diferencia)}</b>
                                       </span>
-                                      {pago.skus_propios?.length || pago.skus_incluidos?.length ? <SubcajasSkus pago={pago} /> : null}
                                       {cierresPend
                                         .filter((h) => sumarDias(pago.fin!, 1) === h.ini)
                                         .map((h) => (
