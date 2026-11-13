@@ -620,7 +620,7 @@ def build_export_pago(
     def motivo(dia: date) -> str | None:
         if ini <= dia <= fin:
             return "Ventana del pago"
-        return "Cierre de mes asignado" if dia in asignados else None
+        return "Día asignado a mano" if dia in asignados else None
 
     def limpio(r: dict, campo: str) -> dict | None:
         if r.get(campo) and sin_comision(r, campo):
@@ -926,10 +926,10 @@ def mover_corte(*, mes, key, izq_pago_id, fecha: date, version, usuario) -> dict
                     detalle={"fecha": fecha.isoformat()})
 
 
-def mover_borde(*, mes, key, pago_id, borde, fecha: date, version, usuario) -> dict:
+def mover_borde(*, mes, key, pago_id, borde, fecha: date, version, usuario, suelto: bool = False) -> dict:
     doc, fila = _contexto_edicion(mes, key, version)
     _pago(fila, pago_id)
-    overrides = fila.mover_borde(pago_id, borde, fecha)
+    overrides = fila.mover_borde(pago_id, borde, fecha, suelto)
     return _guardar(mes, key, doc, usuario, "mover_borde", pago_id=pago_id, overrides=overrides,
                     detalle={"borde": borde, "fecha": fecha.isoformat()})
 
@@ -978,7 +978,8 @@ def recuperar_sugerencia(*, mes, key, pago_id, version, usuario) -> dict:
 
 
 def asignar_dias(*, mes, key, pago_id, dias: list[date], version, usuario) -> dict:
-    """Deja como días de cierre de este pago los dados (a mano, sin sugerencia); lista vacía = quitarlos todos."""
+    """Deja como días asignados de este pago los dados (a mano, sin sugerencia): cualquier día sin pago, sea de cierre
+    de mes o un hueco suelto; lista vacía = quitarlos todos."""
     doc, fila = _contexto_edicion(mes, key, version)
     pago = _pago(fila, pago_id)
     if pago.estado == CONSOLIDADO:
@@ -989,12 +990,11 @@ def asignar_dias(*, mes, key, pago_id, dias: list[date], version, usuario) -> di
     libres = {
         h.ini + timedelta(days=k)
         for h in fila.huecos
-        if h.cierre
         for k in range((h.fin - h.ini).days + 1)
     } - de_otros
     permitidos = libres | set(pago.dias_asignados)
     if not set(dias) <= permitidos:
-        raise ErrorCorte("dia_no_libre", "Solo se asignan días de cierre de mes sin pago; alguno ya no está libre.")
+        raise ErrorCorte("dia_no_libre", "Solo se asignan días sin pago; alguno ya no está libre.")
     nuevo = {k: v for k, v in doc.dias_asignados.items() if k != pago_id}
     if dias:
         nuevo[pago_id] = sorted(set(dias))

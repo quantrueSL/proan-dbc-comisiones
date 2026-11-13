@@ -50,7 +50,11 @@ export default async function ConciliacionCortesPage() {
     error = error ?? (cortes.reason instanceof Error ? cortes.reason.message : "No se pudo cargar la conciliación por cortes.");
   }
 
-  const meses = mesesDisponibles(response?.cobertura?.desde ?? "2026-01-01", hoy);
+  // Mínimo enero de 2026: los datos traen cobros desde el 13-dic-2025 (arrastre del calculado), pero ese diciembre
+  // está incompleto y no debe ofrecerse como mes. Las fechas ISO se comparan como texto.
+  const MES_MINIMO = "2026-01-01";
+  const desdeDatos = response?.cobertura?.desde;
+  const meses = mesesDisponibles(desdeDatos && desdeDatos > MES_MINIMO ? desdeDatos : MES_MINIMO, hoy);
 
   return (
     <CortesWorkspace

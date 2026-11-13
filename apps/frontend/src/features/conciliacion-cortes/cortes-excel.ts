@@ -1,5 +1,5 @@
 import type { CortesExportPagoResponse, CortesPago } from "@/types/comisiones";
-import { ETIQUETA_ESTADO } from "./cortes-logica";
+import { ETIQUETA_ESTADO, cuadra } from "./cortes-logica";
 
 // El Excel de un pago: copia del de la pestaña de Conciliación (mismas hojas, columnas y totales), acotado a la ventana del pago.
 
@@ -161,7 +161,7 @@ const COLOR_ESTADO: Record<CortesPago["estado"], [string, string]> = {
   cons: ["FFE5E7EB", "FF374151"]
 };
 const TEXTO_ESTADO: Record<CortesPago["estado"], string> = {
-  ok: "La comisión calculada cuadra con lo pagado (±$1).",
+  ok: "La comisión calculada cuadra con lo pagado (hasta $10 de diferencia).",
   sug: "Hay una sugerencia que deja este pago exacto; falta aplicarla o descartarla.",
   sin: "Ningún ajuste de hasta 3 días en los cortes cuadra este pago.",
   sinv: "El pago no tiene una ventana legible en su texto.",
@@ -196,7 +196,7 @@ function agregarResumen(libro: import("exceljs").Workbook, datos: CortesExportPa
 
   // Tres tarjetas: pagado, calculado y diferencia (verde si cuadra, roja si no).
   const diferencia = p.diferencia ?? (p.calculado === null ? null : p.calculado - p.pagado);
-  const colorDif = diferencia !== null && Math.abs(diferencia) <= 1 ? VERDE : diferencia === null ? NEUTRO : ROJO;
+  const colorDif = cuadra(diferencia) ? VERDE : diferencia === null ? NEUTRO : ROJO;
   const tarjetas: { col: number; titulo: string; valor: number | null; color: [string, string]; nota: string }[] = [
     { col: 1, titulo: "PAGADO", valor: p.pagado, color: NEUTRO, nota: "Lo que se pagó en SAP" },
     { col: 3, titulo: "CALCULADO", valor: p.calculado, color: NEUTRO, nota: datos.dias.length ? `Incluye ${datos.dias.length} día(s) de cierre asignado(s)` : "Comisión de la ventana del pago" },
@@ -205,7 +205,7 @@ function agregarResumen(libro: import("exceljs").Workbook, datos: CortesExportPa
       titulo: "DIFERENCIA",
       valor: diferencia,
       color: colorDif,
-      nota: diferencia === null ? "Sin cálculo" : Math.abs(diferencia) <= 1 ? "Cuadra" : diferencia > 0 ? "Se calculó más de lo pagado" : "Se calculó menos de lo pagado"
+      nota: diferencia === null ? "Sin cálculo" : cuadra(diferencia) ? "Cuadra" : diferencia > 0 ? "Se calculó más de lo pagado" : "Se calculó menos de lo pagado"
     }
   ];
   for (const t of tarjetas) {
@@ -278,9 +278,9 @@ function agregarResumen(libro: import("exceljs").Workbook, datos: CortesExportPa
     ventanaMovida ? AMBAR : undefined
   );
   const cierre = new Map<string, number>();
-  for (const d of datos.diario) if (d.asignacion === "Cierre de mes asignado") cierre.set(d.fecha, (cierre.get(d.fecha) ?? 0) + d.comision_total);
+  for (const d of datos.diario) if (d.asignacion === "Día asignado a mano") cierre.set(d.fecha, (cierre.get(d.fecha) ?? 0) + d.comision_total);
   dato(
-    "Días de cierre de mes",
+    "Días asignados a mano",
     datos.dias.length
       ? datos.dias.map((d) => `${d} (${textoImporte(cierre.get(d) ?? 0)})`).join(", ") + " incluidos en este pago"
       : "Ninguno asignado",

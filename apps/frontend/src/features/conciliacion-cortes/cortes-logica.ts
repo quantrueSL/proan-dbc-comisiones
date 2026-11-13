@@ -67,7 +67,20 @@ export function fechaConDia(iso: string): string {
 
 /** "27 jun a 3 jul". */
 export function rangoCorto(ini: string, fin: string): string {
-  return `${fechaCorta(ini)} a ${fechaCorta(fin)}`;
+  return ini === fin ? fechaCorta(ini) : `${fechaCorta(ini)} a ${fechaCorta(fin)}`;
+}
+
+/** Días sueltos agrupados por tramos seguidos: "27 mar y 30 a 31 mar" (un tramo de un día va solo, sin "a"). */
+export function listaDias(dias: string[]): string {
+  const orden = [...new Set(dias)].sort();
+  const tramos: [string, string][] = [];
+  for (const d of orden) {
+    const ult = tramos[tramos.length - 1];
+    if (ult && sumarDias(ult[1], 1) === d) ult[1] = d;
+    else tramos.push([d, d]);
+  }
+  const textos = tramos.map(([a, b]) => rangoCorto(a, b));
+  return textos.length > 1 ? `${textos.slice(0, -1).join(", ")} y ${textos[textos.length - 1]}` : (textos[0] ?? "");
 }
 
 // ─── Dinero ──────────────────────────────────────────────────────────────
@@ -83,10 +96,17 @@ export function pesosConSigno(valor: number): string {
   return `${valor >= 0 ? "+" : "-"}$${dinero.format(Math.abs(valor))}`;
 }
 
-/** Diferencia lista para mostrar: "$0" si cuadra (±$1), con signo si no, "—" si no hay. */
+/** Hasta cuántos pesos de diferencia un pago cuenta como cuadrado (igual que TOLERANCIA del backend). */
+export const TOLERANCIA_CUADRA = 10;
+
+export function cuadra(diferencia: number | null): boolean {
+  return diferencia !== null && Math.abs(diferencia) <= TOLERANCIA_CUADRA;
+}
+
+/** Diferencia lista para mostrar: su valor real con signo ("$0" si es menos de medio peso), "—" si no hay. */
 export function textoDiferencia(valor: number | null): string {
   if (valor === null) return "—";
-  return Math.abs(valor) <= 1 ? "$0" : pesosConSigno(valor);
+  return Math.abs(valor) < 0.5 ? "$0" : pesosConSigno(valor);
 }
 
 // ─── Columnas del mes ────────────────────────────────────────────────────
@@ -393,7 +413,7 @@ export function pagosEnVista(fila: CortesFila, pagoId: string, contexto: number)
 
 export type ElementoLinea =
   | { tipo: "pago"; pago: CortesPago }
-  | { tipo: "corte"; izq: string; fecha: string; congelado: boolean }
+  | { tipo: "corte"; izq: string; der: string; fecha: string; congelado: boolean }
   | { tipo: "hueco"; ini: string; fin: string; comision: number; cierre: boolean; izq: string; der: string }
   | { tipo: "traslape"; ini: string; fin: string }
   // Dos pagos separados solo por días ya asignados a mano (el cierre de mes): sin hueco que dibujar, pero el fin del de la izquierda se puede mover.
@@ -408,7 +428,7 @@ export function elementosDeLinea(fila: CortesFila, vista: CortesPago[]): Element
     if (!sig) return;
     const corte = fila.cortes.find((c) => c.izq === pago.pago_id && c.der === sig.pago_id);
     if (corte) {
-      salida.push({ tipo: "corte", izq: corte.izq, fecha: corte.fecha, congelado: corte.congelado });
+      salida.push({ tipo: "corte", izq: corte.izq, der: corte.der, fecha: corte.fecha, congelado: corte.congelado });
       return;
     }
     const hueco = fila.huecos.find((h) => h.despues_de === pago.pago_id && h.antes_de === sig.pago_id);
@@ -671,7 +691,7 @@ export function moverCorteLocal(fila: CortesFila, dias: Map<string, number>, izq
       calculado,
       diferencia,
       sin_calculo: calculado === 0,
-      estado: Math.abs(diferencia) <= 1 ? "ok" : "sin",
+      estado: cuadra(diferencia) ? "ok" : "sin",
       sugerencia: null,
       ajustado: true
     };

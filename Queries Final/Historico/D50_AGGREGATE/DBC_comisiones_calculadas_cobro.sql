@@ -530,7 +530,12 @@ facturas AS (
     )
     AND f.sales_division IN ('H','BO','IA','A','L')
     AND f.document_category = 'M'
-    AND f.billing_date BETWEEN '2026-01-01' AND CURRENT_DATE()
+    -- PISO FIJO CON ARRASTRE DE DICIEMBRE (2026-11-12): el calculado arrancaba el 2026-01-01 y el primer
+    -- periodo pagado de enero (cobros de fines de dic) quedaba sin calculado (+$1.2M de sobrante de pago).
+    -- Facturas desde 2025-11-01 (las cobradas en dic) y cobros desde 2025-12-13. Es un piso FIJO: no se rueda
+    -- cada año, así enero de 2027 ya trae el arrastre de dic de 2026. Las facturas de nov-dic 2025 cobradas
+    -- antes del 13-dic salen sin cobro (no entran a nada por fecha de cobro); el KPI anual filtra por año.
+    AND f.billing_date BETWEEN '2025-11-01' AND CURRENT_DATE()
     AND f.sales_office  NOT IN ('0001', '0174', '0175', '0181')
     AND f.storage_location NOT IN ('BO28','H793','BO01','H723')
 ),
@@ -874,7 +879,7 @@ pago_factura AS (
   WHERE BUKRS_company_code IN ('DBC','PAN')
     AND debit_lg
     AND VBELN_billing_document IS NOT NULL AND VBELN_billing_document != ''
-    AND AUGDT_clearing_dt >= '2026-01-01'
+    AND AUGDT_clearing_dt >= '2025-12-13'   -- piso fijo con arrastre de dic, ver el filtro de billing_date
   GROUP BY VBELN_billing_document
 ),
 

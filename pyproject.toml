@@ -31,3 +31,4 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["apps/comisionesbi/tests"]
+markers = ["tolerancia_real: usa la tolerancia real de $10 en vez de la de $1 de las pruebas del motor"]

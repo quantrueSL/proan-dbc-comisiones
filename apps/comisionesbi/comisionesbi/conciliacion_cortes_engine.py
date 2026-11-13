@@ -37,7 +37,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from typing import Callable, Collection, Iterable, Mapping
 
-TOLERANCIA = 1.0  # pesos: dentro de esto un pago "cuadra"
+TOLERANCIA = 10.0  # pesos: dentro de esto un pago "cuadra", y una sugerencia que lo deje así se ofrece
 MAX_DESPLAZAMIENTO = 3  # días que una sugerencia de borde puede mover cada corte
 
 OK = "ok"
@@ -418,14 +418,18 @@ class FilaResuelta:
             ]
         )
 
-    def mover_borde(self, pago_id: str, borde: str, nueva_fecha: date) -> dict[str, dict[str, date]]:
-        """Mueve un borde que NO es un corte compartido (hueco, traslape o extremo)."""
+    def mover_borde(self, pago_id: str, borde: str, nueva_fecha: date, suelto: bool = False) -> dict[str, dict[str, date]]:
+        """Mueve un borde que NO es un corte compartido (hueco, traslape o extremo).
+
+        `suelto=True` mueve solo el borde de este pago aunque sea un corte compartido: el vecino no se entera y
+        los días que este suelta quedan como hueco (para asignarlos luego a otro pago).
+        """
         if borde not in ("ini", "fin"):
             raise ErrorCorte("borde_invalido", "El borde debe ser 'ini' o 'fin'.")
         p = self.pago(pago_id)
         if self._congelado(pago_id):
             raise ErrorCorte("corte_congelado", "El pago está consolidado.")
-        if any((c.izq == pago_id and borde == "fin") or (c.der == pago_id and borde == "ini") for c in self.cortes):
+        if not suelto and any((c.izq == pago_id and borde == "fin") or (c.der == pago_id and borde == "ini") for c in self.cortes):
             raise ErrorCorte("usa_mover_corte", "Ese borde es un corte compartido: muévelo como corte.")
         ini, fin = (nueva_fecha, p.fin) if borde == "ini" else (p.ini, nueva_fecha)
         if ini is None or fin is None or ini > fin:
@@ -724,11 +728,12 @@ def sugerir_cierre(ctx: _Ctx, i: int) -> Sugerencia | None:
             bloque = corrida[j:]
             total = round(sum(m for _, m in bloque), 2)
             if abs(dif + total) <= TOLERANCIA:
-                candidatos.append((len(bloque), cierre, tuple(d for d, _ in bloque), total))
+                candidatos.append((abs(dif + total) > TOLERANCIA, len(bloque), cierre, tuple(d for d, _ in bloque), total))
     if not candidatos:
         return None
-    candidatos.sort(key=lambda c: (c[0], -c[1].toordinal()))  # la cola más corta; a igual largo, el cierre más cercano
-    _, _, dias, total = candidatos[0]
+    # primero las que cuadran exacto; luego la cola más corta; a igual largo, el cierre más cercano
+    candidatos.sort(key=lambda c: (c[0], c[1], -c[2].toordinal()))
+    _, _, _, dias, total = candidatos[0]
     afectado = Afectado(v.pago_id, v.ini, v.fin, v.ini, v.fin, round(dif, 2), round(dif + total, 2))
     return Sugerencia("cierre", v.pago_id, (), (afectado,), len(candidatos) == 1, len(candidatos), dias_asignar=dias)
 

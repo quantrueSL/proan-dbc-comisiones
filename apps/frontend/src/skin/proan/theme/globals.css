@@ -12140,6 +12140,7 @@ body.proan-report-assistant-open .proan-content-scroll {
 .cortes-corte-flechas { display: flex; gap: 4px; }
 .cortes-corte-flechas button { width: 26px; height: 24px; padding: 0; border: 1px solid #d8d2c8; border-radius: 5px; background: #fff; color: #3d3d7c; font-size: 11px; cursor: pointer; }
 .cortes-corte-flechas button:hover:not(:disabled) { background: #ececf6; }
+.cortes-corte-soltar { display: flex; flex-direction: column; gap: 2px; align-items: flex-start; }
 .cortes-corte-flechas button:disabled { opacity: .35; cursor: not-allowed; }
 .cortes-corte-flechas button:focus-visible { outline: 2px solid #3d3d7c; outline-offset: 1px; }
 .cortes-sugerido { color: #3d3d7c; font-weight: 700; }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CortesEstado, CortesFila, CortesPago, CortesSugerencia } from "@/types/comisiones";
 import {
+  listaDias,
   agruparPorComisionista,
   calculadoPorParte,
   colaDePagos,
@@ -593,5 +594,13 @@ describe("columnas que se dibujan juntas", () => {
     const cortos = [1, 2].map((n) => fila(`k${n}`, [pago(`b${n}`, "2026-08-22", "2026-08-28"), pago(`c${n}`, "2026-08-29", "2026-08-31")]));
     const largo = fila("l", [pago("a", "2026-08-22", "2026-08-30")]);
     expect(columnasUnidas([...cortos, largo], semanas).size).toBe(0);
+  });
+});
+
+describe("listaDias", () => {
+  it("agrupa tramos seguidos y un día solo va sin 'a'", () => {
+    expect(listaDias(["2026-03-27"])).toBe("27 mar");
+    expect(listaDias(["2026-03-31", "2026-03-27", "2026-03-30"])).toBe("27 mar y 30 mar a 31 mar");
+    expect(listaDias(["2026-03-29", "2026-03-30", "2026-03-31"])).toBe("29 mar a 31 mar");
   });
 });

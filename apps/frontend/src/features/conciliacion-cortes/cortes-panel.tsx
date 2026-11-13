@@ -38,6 +38,8 @@ import {
   pagosEnVista,
   pagosOrdenados,
   pesos,
+  cuadra as cuadraDif,
+  listaDias,
   rangoCorto,
   sumarDias,
   textoDiferencia
@@ -85,7 +87,7 @@ function Pastilla({ estado }: { estado: CortesPago["estado"] }) {
 
 function Cifras({ pago }: { pago: CortesPago }) {
   const dif = pago.diferencia;
-  const cuadra = dif !== null && Math.abs(dif) <= 1;
+  const cuadra = cuadraDif(dif);
   return (
     <dl className="cortes-cifras">
       <div>
@@ -189,7 +191,7 @@ function DetalleTabla({
 
 function Resumen({ pago }: { pago: CortesPago }) {
   const dif = pago.diferencia;
-  const cuadra = dif !== null && Math.abs(dif) <= 1;
+  const cuadra = cuadraDif(dif);
   return (
     <dl className="cortes-resumen">
       <div>
@@ -242,7 +244,7 @@ function describirEvento(e: CortesEvento): string {
     case "borrar_comentario":
       return "borró un comentario";
     case "asignar_dias":
-      return e.detalle?.dias ? `asignó los días de cierre ${e.detalle.dias.split(",").map(fechaCorta).join(", ")}` : "quitó los días de cierre asignados";
+      return e.detalle?.dias ? `asignó los días de cierre ${listaDias(e.detalle.dias.split(","))}` : "quitó los días de cierre asignados";
     default:
       return e.tipo;
   }
@@ -455,6 +457,16 @@ export function CortesPanel({
     void editar("mover-borde", { pago_id: izqId, borde: "fin", fecha: nueva }, undefined, false);
   }
 
+  // Soltar un día de un solo lado de un corte compartido: ese pago lo cede y el vecino no lo toma, queda como hueco.
+  function soltarDia(pagoId: string, borde: "ini" | "fin") {
+    const p = filaBase?.pagos.find((x) => x.pago_id === pagoId);
+    const actual = borde === "ini" ? p?.ini : p?.fin;
+    if (!filaBase || guardando || !p?.ini || !p.fin || !actual) return;
+    const nueva = sumarDias(actual, borde === "ini" ? 1 : -1);
+    if (nueva < p.ini || nueva > p.fin) return;
+    void editar("mover-borde", { pago_id: pagoId, borde, fecha: nueva, suelto: true }, "Día soltado: queda sin pago.", false);
+  }
+
   // Flechas del fin del pago de la izquierda, en el hueco o el salto de fin de mes que lo separa del siguiente.
   function flechasFin(el: { izq: string; der: string }) {
     const izq = filaBase?.pagos.find((p) => p.pago_id === el.izq);
@@ -565,14 +577,16 @@ export function CortesPanel({
   const siguiente = posicion >= 0 && posicion < ordenados.length - 1 ? ordenados[posicion + 1] : null;
   const huerfanos = filaActual.huerfanos ?? [];
   const consolidado = pago.estado === "cons";
-  // Cierre de mes a mano: los días libres de los huecos de cierre y los que este pago ya tiene asignados.
-  const huecosCierre = puedeEditar && !consolidado && !sinVentana ? filaActual.huecos.filter((h) => h.cierre) : [];
   // Huecos de cierre ordenados por cercanía al pago: el del mes que se está viendo queda primero.
   const diasDeDistancia = (h: { ini: string; fin: string }) => {
     const ref = pago.ini ?? h.ini;
     const dif = h.fin < ref ? Date.parse(ref) - Date.parse(h.fin) : Date.parse(h.ini) - Date.parse(pago.fin ?? ref);
     return Math.max(0, Math.round(dif / 86400000));
   };
+  // Cierre de mes a mano: los días libres de los huecos de cierre y los que este pago ya tiene asignados.
+  // También los huecos sueltos con comisión (un día que ningún pago cubre), si están a un mes o menos del pago.
+  const hayEdicion = puedeEditar && !consolidado && !sinVentana;
+  const huecosCierre = hayEdicion ? filaActual.huecos.filter((h) => h.cierre || (h.comision > 0 && diasDeDistancia(h) <= 31)) : [];
   const huecosCierreOrdenados = [...huecosCierre].sort((a, b) => diasDeDistancia(a) - diasDeDistancia(b));
   const diasPropios = pago.dias_asignados ?? [];
   const asignadosAOtros = new Set(filaActual.pagos.filter((p) => p.pago_id !== pago.pago_id).flatMap((p) => p.dias_asignados ?? []));
@@ -679,7 +693,7 @@ export function CortesPanel({
                 </tr>
                 <tr>
                   <td>Diferencia</td>
-                  <td className={`n ${pago.diferencia !== null && Math.abs(pago.diferencia) <= 1 ? "is-cuadra" : "is-dif"}`}>
+                  <td className={`n ${cuadraDif(pago.diferencia) ? "is-cuadra" : "is-dif"}`}>
                     {textoDiferencia(pago.diferencia)}
                   </td>
                 </tr>
@@ -866,6 +880,38 @@ export function CortesPanel({
                                     </button>
                                   </span>
                                 ) : null}
+                                {movible
+                                  ? (() => {
+                                      const izqP = filaBase?.pagos.find((x) => x.pago_id === el.izq);
+                                      const derP = filaBase?.pagos.find((x) => x.pago_id === el.der);
+                                      return (
+                                        <span className="cortes-corte-soltar">
+                                          {izqP?.ini && izqP.fin && izqP.fin > izqP.ini ? (
+                                            <button
+                                              className="cortes-ir"
+                                              disabled={guardando}
+                                              onClick={() => soltarDia(el.izq, "fin")}
+                                              title="El pago anterior cede ese día y el siguiente no lo toma: queda sin pago para asignarlo a otro"
+                                              type="button"
+                                            >
+                                              Soltar {fechaCorta(izqP.fin)} del anterior
+                                            </button>
+                                          ) : null}
+                                          {derP?.ini && derP.fin && derP.fin > derP.ini ? (
+                                            <button
+                                              className="cortes-ir"
+                                              disabled={guardando}
+                                              onClick={() => soltarDia(el.der, "ini")}
+                                              title="El pago siguiente cede ese día y el anterior no lo toma: queda sin pago para asignarlo a otro"
+                                              type="button"
+                                            >
+                                              Soltar {fechaCorta(derP.ini)} del siguiente
+                                            </button>
+                                          ) : null}
+                                        </span>
+                                      );
+                                    })()
+                                  : null}
                                 {sugerencia?.cambios.some((c) => c.borde === "fin" && c.pago_id === el.izq) ? (
                                   <small className="cortes-sugerido">
                                     Sugerido: {fechaConDia(sugerencia.cambios.find((c) => c.borde === "fin" && c.pago_id === el.izq)!.a)}
@@ -956,10 +1002,8 @@ export function CortesPanel({
                               </div>
                               {(p.dias_asignados ?? []).length ? (
                                 <small className="cortes-incluye">
-                                  Incluye el cierre del{" "}
-                                  {(p.dias_asignados ?? []).length > 1
-                                    ? rangoCorto(p.dias_asignados![0], p.dias_asignados![p.dias_asignados!.length - 1])
-                                    : fechaCorta(p.dias_asignados![0])}
+                                  Incluye los días{" "}
+                                  {listaDias(p.dias_asignados ?? [])}
                                   :{" "}
                                   {pesos((p.dias_asignados ?? []).reduce((t, d) => t + (dias.get(d) ?? 0), 0))}
                                 </small>
@@ -1052,10 +1096,10 @@ export function CortesPanel({
               {huecosCierre.length || diasPropios.length ? (
                 <div className="cortes-bloque">
                   <div className="cortes-caja">
-                    <h3>Cierre de mes</h3>
+                    <h3>Cierre de mes y días sin pago</h3>
                     {diasPropios.length ? (
                       <p>
-                        Este pago incluye el cierre del {diasPropios.map(fechaCorta).join(", ")}:{" "}
+                        Este pago incluye los días {listaDias(diasPropios)}:{" "}
                         {pesos(diasPropios.reduce((t, d) => t + (dias.get(d) ?? 0), 0))}.{" "}
                         <button
                           className="cortes-ir"
@@ -1073,7 +1117,7 @@ export function CortesPanel({
                         for (let d = h.ini; d <= h.fin; d = sumarDias(d, 1)) dd.push(d);
                         return (
                           <div className={`cortes-cierre${i === 0 ? " is-cercano" : ""}`} key={h.ini}>
-                            <b>Cierre de {etiquetaMes(h.ini.slice(0, 7))}</b>
+                            <b>{h.cierre ? `Cierre de ${etiquetaMes(h.ini.slice(0, 7))}` : `Sin pago, ${rangoCorto(h.ini, h.fin)}`}</b>
                             <small>{i === 0 ? "El más cercano a este pago" : `A ${diasDeDistancia(h)} días de este pago`}</small>
                             <div className="cortes-dias">
                               {dd.map((d) => {

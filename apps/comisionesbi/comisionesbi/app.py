@@ -193,6 +193,7 @@ class CortesMoverBordeBody(CortesEdicion):
     pago_id: str
     borde: Literal["ini", "fin"]
     fecha: date
+    suelto: bool = False
 
 
 class CortesCambioBody(BaseModel):
@@ -469,7 +470,7 @@ def post_cortes_mover_borde(body: CortesMoverBordeBody, usuario: str = Depends(e
     """Mueve un borde que no es un corte compartido (extremo de la fila, hueco o traslape)."""
     return cortes.mover_borde(
         mes=body.mes, key=_llave(body), pago_id=body.pago_id, borde=body.borde, fecha=body.fecha,
-        version=body.version, usuario=usuario,
+        version=body.version, usuario=usuario, suelto=body.suelto,
     )
 
 

@@ -547,3 +547,31 @@ def test_el_bloque_de_fin_de_mes_incluye_los_dias_que_la_semana_anterior_suelta(
     fr = resolver_fila(key, pagos, SerieDiaria(dias), EstadoFila(overrides={a_id: {"fin": date(2026, 6, 28)}}, dias_asignados=asignados), cierres=cierres)
     assert fr.huecos == [] and all(p.estado == OK for p in fr.pagos)
     assert fr.pagos[1].dias_asignados == (date(2026, 6, 29), date(2026, 6, 30))
+
+
+@pytest.fixture(autouse=True)
+def _tolerancia_de_un_peso(request, monkeypatch):
+    """Los montos de estas pruebas son de $20 por día: con la tolerancia real ($20) nada se distinguiría."""
+    if "tolerancia_real" not in request.keywords:
+        monkeypatch.setattr(cc, "TOLERANCIA", 1.0)
+
+
+@pytest.mark.tolerancia_real
+def test_hasta_10_pesos_de_diferencia_cuenta_como_cuadrado_y_una_sugerencia_a_10_se_ofrece():
+    # pago con 5 de diferencia: cuadra (ok) pero la diferencia sigue siendo la real
+    key, pagos, serie, cierres = _fila_con_cierre(75.0 + 10.0)  # calcula 80 con el cierre; sin él 60
+    b = resolver_fila(key, pagos, serie, None, cierres=cierres).pagos[1]
+    assert b.estado == SUGERENCIA and b.sugerencia.tipo == "cierre"
+    # pagado 65: sin el cierre calcula 60 (dif -5): cuadra
+    key, pagos, serie, cierres = _fila_con_cierre(65.0)
+    b = resolver_fila(key, pagos, serie, None, cierres=cierres).pagos[1]
+    assert b.estado == OK and b.diferencia == -5.0
+    # pagado 90: faltan 30; con el cierre de 20 queda a 10 y se ofrece
+    key, pagos, serie, cierres = _fila_con_cierre(90.0)
+    b = resolver_fila(key, pagos, serie, None, cierres=cierres).pagos[1]
+    assert b.estado == SUGERENCIA and b.sugerencia.tipo == "cierre"
+    assert b.sugerencia.afectados[0].diferencia_despues == -10.0
+    # pagado 91: ni con el cierre llega a 10 pesos
+    key, pagos, serie, cierres = _fila_con_cierre(91.0)
+    b = resolver_fila(key, pagos, serie, None, cierres=cierres).pagos[1]
+    assert b.sugerencia is None or b.sugerencia.tipo != "cierre"

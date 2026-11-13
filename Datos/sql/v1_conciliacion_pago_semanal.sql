@@ -86,16 +86,16 @@ CLUSTER BY division_code, comisionista
 AS
 WITH bsak_crudo AS (
   -- Recarga completa hasta el 29-sep (ver cabecera).
-  SELECT BUKRS, LIFNR, BUDAT, BLART, SGTXT, DMBTR, QSSHB, AUGBL, GJAHR, BELNR, BUZEI
+  SELECT BUKRS, LIFNR, BUDAT, BLART, SGTXT, DMBTR, QSSHB, AUGBL, AUGDT, GJAHR, BELNR, BUZEI
   FROM `proan-quantrue.D00_SANDBOX.proan_BSAK_20260929`
   UNION ALL
   -- Pagos posteriores a la recarga: todas las fotos diarias desde ese día.
-  SELECT BUKRS, LIFNR, BUDAT, BLART, SGTXT, DMBTR, QSSHB, AUGBL, GJAHR, BELNR, BUZEI
+  SELECT BUKRS, LIFNR, BUDAT, BLART, SGTXT, DMBTR, QSSHB, AUGBL, AUGDT, GJAHR, BELNR, BUZEI
   FROM `proan-quantrue.D00_SANDBOX.RT_BSAK_*`
   WHERE _TABLE_SUFFIX >= '20260929' AND BUDAT > '20260929'
   UNION ALL
   -- La tabla viva, mismo corte.
-  SELECT BUKRS, LIFNR, BUDAT, BLART, SGTXT, DMBTR, QSSHB, AUGBL, GJAHR, BELNR, BUZEI
+  SELECT BUKRS, LIFNR, BUDAT, BLART, SGTXT, DMBTR, QSSHB, AUGBL, AUGDT, GJAHR, BELNR, BUZEI
   FROM `proan-quantrue.D00_SANDBOX.RT_BSAK`
   WHERE BUDAT > '20260929'
 ),
@@ -103,15 +103,26 @@ WITH bsak_crudo AS (
 -- recarga trae cada documento repetido (PAN 1.1M filas / 317K llaves, copias
 -- con el mismo importe) y las fotos RT se solapan entre sí.
 bsak AS (
-  SELECT BUKRS, LIFNR, BUDAT, BLART, SGTXT, DMBTR, QSSHB, AUGBL, GJAHR, BELNR
+  SELECT BUKRS, LIFNR, BUDAT, BLART, SGTXT, DMBTR, QSSHB, AUGBL, AUGDT, GJAHR, BELNR
   FROM bsak_crudo
-  QUALIFY ROW_NUMBER() OVER (PARTITION BY BUKRS, GJAHR, BELNR, BUZEI ORDER BY BUDAT) = 1
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY BUKRS, GJAHR, BELNR, BUZEI ORDER BY BUDAT, AUGBL, SGTXT DESC) = 1   -- desempate fijo (2026-11-12): sin él, copias con distinta compensación/texto salían al azar
 ),
 -- Compensaciones que incluyen una transferencia real (KZ). Una factura de
 -- comisión cerrada sin KZ (contra YE/AB) es una cancelación, no un pago:
 -- 92 en 2026 (~$5M), p.ej. PAN 25-31 jul registrada dos veces (2026-10-05).
 compensado_con_pago AS (
   SELECT DISTINCT BUKRS, LIFNR, AUGBL FROM bsak WHERE BLART = 'KZ'
+),
+-- Pagos KZ REVERSADOS en SAP (2026-11-12, por si acaso): `bkpf.STBLG` trae el documento que reversó el pago. Una
+-- factura compensada por un KZ reversado nunca se pagó. Hoy no cambia ningún número (al reversarse, SAP deja la
+-- factura compensada por el documento de anulación AB, que no es KZ, y la regla de arriba ya la excluye); cubre
+-- el caso de una copia vieja de la factura (de antes del reverso), como el 5100175458 de PAN del 14-ago ($1,525).
+kz_reversado AS (
+  SELECT DISTINCT BUKRS_company_code AS bukrs, BELNR_account_document_number AS belnr, GJAHR_fiscal_year AS gjahr
+  FROM `proan-quantrue.D30_INTEGRATION.bkpf_account_document_header`
+  WHERE BLART_document_type = 'KZ' AND BUKRS_company_code IN ('DBC', 'PAN')
+    AND NULLIF(TRIM(STBLG_reverse_document_number), '') IS NOT NULL
+    AND TRIM(STBLG_reverse_document_number) != '0000000000'
 ),
 pago_real AS (
   -- BLART='RE' es el lado con el texto real; el otro lado (KZ) trae SGTXT vacío.
@@ -139,7 +150,7 @@ pago_real AS (
       -- Error de texto (cliente, 13-oct): "COMISION CROQUETA 14-20 FEBRERO" de Agustín y César es Huevo.
       WHEN BUKRS = 'DBC' AND GJAHR = '2026' AND BELNR IN ('5100002986', '5100002934') THEN 'H'
       WHEN BUKRS = 'PAN' THEN 'H'
-      ELSE CASE REGEXP_EXTRACT(UPPER(SGTXT), r'^COMISION(?:ES)?\s+([A-ZÑ]+)')
+      ELSE CASE REGEXP_EXTRACT(UPPER(SGTXT), r'^COMISION(?:ES)?\s+(?:DE\s+)?([A-ZÑ]+)')
         WHEN 'HUEVO'    THEN 'H'
         WHEN 'VUALA'    THEN 'BO'
         WHEN 'CROQUETA' THEN 'IA'
@@ -172,11 +183,18 @@ pago_real AS (
     -- Respaldo para cuando el texto no nombra el mes -- ver `periodo` abajo.
     CAST(SUBSTR(BUDAT, 5, 2) AS INT64) AS mes_budat,
     -- Base antes de IVA/retenciones; si viene en 0, se deduce del neto (ver cabecera).
-    IF(QSSHB <> 0, QSSHB, ROUND(DMBTR / 1.0533, 2)) AS pagado
+    IF(QSSHB <> 0, QSSHB, ROUND(DMBTR / 1.0533, 2)) AS pagado,
+    -- Para el respaldo de pagos sin periodo en el texto (ver `sin_periodo`).
+    BUDAT AS budat,
+    UPPER(SGTXT) AS sgtxt_up,
+    BELNR AS belnr,
+    GJAHR AS gjahr
   FROM bsak
   WHERE BUKRS IN ('DBC', 'PAN') AND BLART = 'RE' AND UPPER(SGTXT) LIKE '%COMISION%'
     AND EXISTS (SELECT 1 FROM compensado_con_pago k
                 WHERE k.BUKRS = bsak.BUKRS AND k.LIFNR = bsak.LIFNR AND k.AUGBL = bsak.AUGBL)
+    AND NOT EXISTS (SELECT 1 FROM kz_reversado r
+                    WHERE r.bukrs = bsak.BUKRS AND r.belnr = bsak.AUGBL AND r.gjahr = SUBSTR(bsak.AUGDT, 1, 4))
 ),
 periodo AS (
   -- El año sale del BUDAT del pago; diciembre pagado en enero es del año
@@ -219,11 +237,157 @@ periodo AS (
 periodo_valido AS (
   SELECT * FROM periodo WHERE desde IS NOT NULL
 ),
+-- RESPALDO PARA PAGOS SIN PERIODO EN EL TEXTO (2026-11-12, decidido con Silvana; medido en
+-- `data/notas/analisis_diferencia_pagado_calculado_2026-11-12.md`): "COMISION HUEVO", "COMISION VUALA",
+-- "COMISION POR COLOCACION...", etc. no traen rango de días y antes se descartaban (~$1.14M ene-oct).
+-- Regla: el periodo es el que TERMINÓ el viernes anterior al BUDAT del pago, con el calendario de cortes de
+-- `dm_DBC_periodo_pago` (un periodo que cruza de mes se corta en el último día del mes; el primero del mes
+-- nuevo arranca el día 1). Validada sobre pagos con periodo en el texto: acierta 95.4% DBC y 97.6% PAN.
+-- Dos excepciones puntuales, con el RANGO COMPLETO en una sola fila (el pago cubre varias semanas):
+--   - "COMISION LECHE SEMANA ENERO - FEBRERO" (28 pagos, $248K, pagados en marzo): 01-ene a fin de feb.
+--   - Diagonales "06/12 AL 20/02/26" (OROL, $86K): del 06-dic al 20-feb.
+-- GUARDA: el JOIN final con `oficina_lifnr` descarta a quien no sea comisionista de esa sociedad+división en
+-- `dm_DBC_comisionista` (p.ej. PAN 0000004566 y 0000012823, pagos de servicios con texto "COMISION").
+-- Se excluyen además los textos de comisión BANCARIA (transferencia / USD / internacional).
+-- Un pago que acumula varias semanas sin avisarlo en el texto (Agustín Jaimes Huevo, 15-may, $153K = 01 a 22 de
+-- mayo) se resuelve con la orden de compra (`po_rango`, abajo). LÍMITE: si no hay posición o su texto no trae
+-- periodo, queda UNA sola semana del calendario (acierta el mes, no la semana).
+sin_periodo_cal AS (
+  SELECT
+    sociedad, LIFNR, division, pagado, belnr, gjahr,
+    REGEXP_CONTAINS(sgtxt_up, r'ENERO\s*-\s*FEBRERO') OR diag AS excepcion,
+    CASE
+      WHEN REGEXP_CONTAINS(sgtxt_up, r'ENERO\s*-\s*FEBRERO') THEN DATE(EXTRACT(YEAR FROM b), 1, 1)
+      WHEN diag THEN DATE(2000 + SAFE_CAST(REGEXP_EXTRACT(sgtxt_up, r'AL\s*\d{1,2}/\d{1,2}/(\d{2})') AS INT64)
+        - IF(SAFE_CAST(REGEXP_EXTRACT(sgtxt_up, r'\d{1,2}/(\d{1,2})\s*AL') AS INT64)
+             > SAFE_CAST(REGEXP_EXTRACT(sgtxt_up, r'AL\s*\d{1,2}/(\d{1,2})/') AS INT64), 1, 0),
+        SAFE_CAST(REGEXP_EXTRACT(sgtxt_up, r'\d{1,2}/(\d{1,2})\s*AL') AS INT64),
+        SAFE_CAST(REGEXP_EXTRACT(sgtxt_up, r'(\d{1,2})/\d{1,2}\s*AL') AS INT64))
+      WHEN DATE_TRUNC(sabado, MONTH) != DATE_TRUNC(viernes, MONTH) THEN sabado
+      WHEN DATE_TRUNC(DATE_SUB(sabado, INTERVAL 7 DAY), MONTH) != DATE_TRUNC(DATE_SUB(sabado, INTERVAL 1 DAY), MONTH)
+        THEN DATE_TRUNC(sabado, MONTH)
+      ELSE sabado
+    END AS desde,
+    CASE
+      WHEN REGEXP_CONTAINS(sgtxt_up, r'ENERO\s*-\s*FEBRERO') THEN LAST_DAY(DATE(EXTRACT(YEAR FROM b), 2, 1))
+      WHEN diag THEN DATE(2000 + SAFE_CAST(REGEXP_EXTRACT(sgtxt_up, r'AL\s*\d{1,2}/\d{1,2}/(\d{2})') AS INT64),
+        SAFE_CAST(REGEXP_EXTRACT(sgtxt_up, r'AL\s*\d{1,2}/(\d{1,2})/') AS INT64),
+        SAFE_CAST(REGEXP_EXTRACT(sgtxt_up, r'AL\s*(\d{1,2})/') AS INT64))
+      WHEN DATE_TRUNC(sabado, MONTH) != DATE_TRUNC(viernes, MONTH) THEN LAST_DAY(sabado)
+      ELSE viernes
+    END AS hasta
+  FROM (
+    SELECT
+      *,
+      DATE_SUB(viernes, INTERVAL 6 DAY) AS sabado
+    FROM (
+      SELECT
+        *,
+        REGEXP_CONTAINS(sgtxt_up, r'\d{1,2}/\d{1,2}\s*AL\s*\d{1,2}/\d{1,2}/\d{2}') AS diag,
+        -- Viernes anterior al pago (si el pago cae en viernes, el de la semana anterior).
+        DATE_SUB(b, INTERVAL IF(MOD(EXTRACT(DAYOFWEEK FROM b) - 6 + 7, 7) = 0, 7,
+                                MOD(EXTRACT(DAYOFWEEK FROM b) - 6 + 7, 7)) DAY) AS viernes
+      FROM (SELECT *, PARSE_DATE('%Y%m%d', budat) AS b FROM pago_real)
+    )
+  )
+  WHERE division IS NOT NULL
+    AND (dia_ini IS NULL OR dia_fin IS NULL)
+    AND NOT REGEXP_CONTAINS(sgtxt_up, r'TRANSFERENCIA|INTERNACIONAL|USD|BANCARI')
+),
+-- ORDEN DE COMPRA (2026-11-12): cada pago RE de comisión nace de una factura MIRO que apunta a una posición de
+-- una orden de compra (BSAK RE -> `bkpf_account_document_header.AWKEY` = doc MIRO + año -> `sap_ekbe` VGABE='2'
+-- -> `sap_purchasing_orders`). En DBC hay una orden por comisionista+división+año y una posición por pago.
+-- Sirve para dos cosas, solo en los pagos sin periodo en el texto:
+--   1. División: si el texto de la posición dice otra ("COMISION CROQUETA") que el del pago ("COMISION HUEVO").
+--   2. Semanas seguidas: el texto de la posición trae un periodo, pero es un rótulo (el lote de Agustín del
+--      15-may dice "01-08 MAYO" y cubre 01 a 22). El rango real es del inicio de ese rótulo hasta el día
+--      anterior al siguiente periodo LEGIBLE de las demás posiciones de esa orden (aquí: 23-30 MAYO).
+-- Si no hay posición, o el texto de la posición no trae periodo, o el rango es raro (>70 días), se queda con el
+-- calendario de `sin_periodo_cal`. Siempre con BUKRS: el BELNR se repite entre sociedades.
+po_pago AS (
+  SELECT sociedad, belnr, gjahr, ebeln, ebelp FROM (
+    SELECT c.sociedad, c.belnr, c.gjahr, e.ebeln, e.ebelp,
+      ROW_NUMBER() OVER (PARTITION BY c.sociedad, c.belnr, c.gjahr ORDER BY e.wr DESC) AS rn
+    FROM (SELECT DISTINCT sociedad, belnr, gjahr FROM sin_periodo_cal WHERE NOT excepcion) c
+    JOIN (
+      SELECT BUKRS_company_code AS bukrs, BELNR_account_document_number AS belnr, GJAHR_fiscal_year AS gjahr,
+        SUBSTR(AWKEY_reference_transaction_code, 1, 10) AS mm_doc, SUBSTR(AWKEY_reference_transaction_code, 11, 4) AS mm_anio
+      FROM `proan-quantrue.D30_INTEGRATION.bkpf_account_document_header`
+      WHERE AWTYP_reference_transaction = 'RMRP' AND BUKRS_company_code IN ('DBC', 'PAN')
+    ) k ON k.bukrs = c.sociedad AND k.belnr = c.belnr AND k.gjahr = c.gjahr
+    JOIN (
+      SELECT EBELN AS ebeln, EBELP AS ebelp, BELNR AS mm_doc, GJAHR AS mm_anio, SUM(WRBTR) AS wr
+      FROM `proan-quantrue.D30_INTEGRATION.sap_ekbe`
+      WHERE VGABE = '2'
+      GROUP BY 1, 2, 3, 4 HAVING SUM(WRBTR) > 1
+    ) e ON e.mm_doc = k.mm_doc AND e.mm_anio = k.mm_anio
+  ) WHERE rn = 1
+),
+-- Todas las posiciones de esas órdenes con el periodo que dice su texto ("... SEMANA 23-30 MAYO"), si lo trae.
+po_leidas AS (
+  SELECT ebeln, ebelp, t, d1, d2, mes,
+    IF(mes IS NOT NULL AND d1 IS NOT NULL, DATE(anio, mes, d1), NULL) AS desde,
+    IF(mes IS NOT NULL AND d2 IS NOT NULL, DATE(anio, mes, d2), NULL) AS hasta
+  FROM (
+    SELECT
+      ebeln, ebelp, t,
+      SAFE_CAST(REGEXP_EXTRACT(t, r'(\d{1,2})\s*-\s*\d{1,2}\s*[A-ZÑ]{3,}') AS INT64) AS d1,
+      SAFE_CAST(REGEXP_EXTRACT(t, r'\d{1,2}\s*-\s*(\d{1,2})\s*[A-ZÑ]{3,}') AS INT64) AS d2,
+      CASE REGEXP_EXTRACT(t, r'\d{1,2}\s*-\s*\d{1,2}\s*([A-ZÑ]{3,})')
+        WHEN 'ENERO' THEN 1 WHEN 'FEBRERO' THEN 2 WHEN 'MARZO' THEN 3 WHEN 'ABRIL' THEN 4
+        WHEN 'MAYO' THEN 5 WHEN 'JUNIO' THEN 6 WHEN 'JULIO' THEN 7 WHEN 'AGOSTO' THEN 8
+        WHEN 'SEPTIEMBRE' THEN 9 WHEN 'OCTUBRE' THEN 10 WHEN 'NOVIEMBRE' THEN 11 WHEN 'DICIEMBRE' THEN 12
+        WHEN 'ABRL' THEN 4 WHEN 'JUNI' THEN 6
+      END AS mes,
+      -- El año sale de la creación de la posición; diciembre creado en ene-feb es del año anterior.
+      EXTRACT(YEAR FROM creado) - IF(
+        REGEXP_EXTRACT(t, r'\d{1,2}\s*-\s*\d{1,2}\s*([A-ZÑ]{3,})') = 'DICIEMBRE' AND EXTRACT(MONTH FROM creado) <= 2, 1, 0) AS anio
+    FROM (
+      SELECT EBELN_OrdenCompra AS ebeln, EBELP_Posicion AS ebelp, UPPER(TXZ01_TextoBreve) AS t,
+        CREATIONDATE_FechaCreacion AS creado
+      FROM `proan-quantrue.D30_INTEGRATION.sap_purchasing_orders`
+      WHERE EBELN_OrdenCompra IN (SELECT ebeln FROM po_pago)
+    )
+  )
+),
+-- Por pago: su posición, el periodo de su rótulo y el siguiente periodo legible de OTRAS posiciones de la orden.
+po_rango AS (
+  SELECT pp.sociedad, pp.belnr, pp.gjahr, ANY_VALUE(own.t) AS t_pos,
+    ANY_VALUE(own.desde) AS p_desde, ANY_VALUE(own.hasta) AS p_hasta, MIN(o.desde) AS sig_desde
+  FROM po_pago pp
+  JOIN po_leidas own ON own.ebeln = pp.ebeln AND own.ebelp = pp.ebelp
+  LEFT JOIN po_leidas o ON o.ebeln = pp.ebeln AND o.ebelp != pp.ebelp AND o.desde > own.desde
+  GROUP BY pp.sociedad, pp.belnr, pp.gjahr
+),
+sin_periodo AS (
+  SELECT
+    c.sociedad, c.LIFNR, c.pagado,
+    -- División de la orden de compra si el texto de la posición nombra una (solo DBC; PAN siempre es huevo).
+    IF(c.sociedad = 'DBC',
+      COALESCE(CASE REGEXP_EXTRACT(r.t_pos, r'^COMISION(?:ES)?\s+(?:DE\s+)?([A-ZÑ]+)')
+        WHEN 'HUEVO' THEN 'H' WHEN 'VUALA' THEN 'BO' WHEN 'CROQUETA' THEN 'IA' WHEN 'LECHE' THEN 'L' END, c.division),
+      c.division) AS division,
+    IF(rango_ok, r.p_desde, c.desde) AS desde,
+    IF(rango_ok, rango_hasta, c.hasta) AS hasta
+  FROM (
+    SELECT *, COALESCE(DATE_SUB(sig_desde, INTERVAL 1 DAY), p_hasta) AS rango_hasta,
+      p_desde IS NOT NULL AND COALESCE(DATE_SUB(sig_desde, INTERVAL 1 DAY), p_hasta) IS NOT NULL
+        AND COALESCE(DATE_SUB(sig_desde, INTERVAL 1 DAY), p_hasta) >= p_desde
+        AND DATE_DIFF(COALESCE(DATE_SUB(sig_desde, INTERVAL 1 DAY), p_hasta), p_desde, DAY) <= 70 AS rango_ok
+    FROM po_rango
+  ) r
+  RIGHT JOIN sin_periodo_cal c
+    ON c.sociedad = r.sociedad AND c.belnr = r.belnr AND c.gjahr = r.gjahr AND NOT c.excepcion
+),
 -- Un renglón por sociedad × comisionista × división × periodo (suma
 -- correcciones si las hay).
 pago AS (
   SELECT sociedad, LIFNR, division, desde, hasta, SUM(pagado) AS pagado
-  FROM periodo_valido
+  FROM (
+    SELECT sociedad, LIFNR, division, pagado, desde, hasta FROM periodo_valido
+    UNION ALL
+    SELECT sociedad, LIFNR, division, pagado, desde, hasta FROM sin_periodo WHERE desde IS NOT NULL
+  )
   GROUP BY sociedad, LIFNR, division, desde, hasta
 ),
 -- EL PUENTE, por ID, sociedad Y DIVISIÓN (2026-09-09, corregido): BSAK ya
@@ -287,7 +451,7 @@ SELECT
   ANY_VALUE(o.persona)                                     AS comisionista,
   p.division                                               AS division_code,
   p.desde                                                  AS periodo,
-  ANY_VALUE(p.hasta)                                       AS periodo_fin,
+  p.hasta                                                  AS periodo_fin,
   ANY_VALUE(p.pagado)                                      AS pago_real,
   ROUND(SUM(c.comision_mxn), 2)                            AS comision_calculada,
   ROUND(SUM(c.comision_mxn) - ANY_VALUE(p.pagado), 2)      AS diferencia,
@@ -300,4 +464,4 @@ LEFT JOIN `proan-quantrue.ZZ_PRUEBAS.dbc_comisiones_calculadas_cobro` c
       AND c.oficina_ventas  = o.oficina
       AND c.division        = p.division
       AND c.fecha_cobro BETWEEN p.desde AND p.hasta   -- fecha de cobro, ver cabecera
-GROUP BY p.sociedad, p.LIFNR, p.division, p.desde;
+GROUP BY p.sociedad, p.LIFNR, p.division, p.desde, p.hasta;

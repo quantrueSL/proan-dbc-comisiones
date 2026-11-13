@@ -562,7 +562,7 @@ def test_el_export_de_un_pago_trae_su_ventana_y_los_dias_de_cierre_asignados(bq,
     r = svc.build_export_pago(sociedad="DBC", comisionista_id=LIFNR, division_code="H",
                               ini=date(2026, 7, 1), fin=date(2026, 7, 3), dias=[date(2026, 6, 30)])
     assert [(d["fecha"], d["asignacion"]) for d in r["diario"]] == [
-        ("2026-06-30", "Cierre de mes asignado"), ("2026-07-01", "Ventana del pago")]
+        ("2026-06-30", "Día asignado a mano"), ("2026-07-01", "Ventana del pago")]
     assert r["dias"] == ["2026-06-30"]
     assert [(f["billing_document"], f["fecha_cobro"], f["asignacion"]) for f in r["factura"]] == [("9001", "2026-07-01", "Ventana del pago")]
     # por periodo y producto: la ventana del pago y, aparte, el día de cierre asignado
@@ -611,6 +611,28 @@ def test_asignar_dias_rechaza_un_dia_que_no_es_de_cierre_libre(bq, monkeypatch):
     with pytest.raises(ErrorCorte) as e:
         svc.asignar_dias(mes="2026-07", key=KEY, pago_id=PAGO2, dias=[date(2026, 7, 2)], version=0, usuario="ana")
     assert e.value.codigo == "dia_no_libre"
+
+
+def test_asignar_dias_acepta_un_hueco_suelto_que_no_es_de_cierre(bq, monkeypatch):
+    # sin día de cierre, el hueco del 1 al 3 de julio es un hueco cualquiera y también se puede asignar a un pago
+    _con_docs(monkeypatch, [_doc(1, 0, 3, _suma(0, 3)), _doc(2, 7, 13, _suma(7, 13) + MONTOS[4])])
+    monkeypatch.setattr(svc, "_cierres", lambda: frozenset())
+    v = svc.asignar_dias(mes="2026-07", key=KEY, pago_id=PAGO2, dias=[date(2026, 7, 1)], version=0, usuario="ana")
+    assert _fila(v)[PAGO2]["dias_asignados"] == ["2026-07-01"] and v["fila"]["huecos"]
+
+
+def test_soltar_un_dia_de_un_corte_compartido_deja_hueco_sin_mover_al_vecino(bq, monkeypatch):
+    # dos pagos pegados (sáb-vie): el segundo suelta su primer día y el primero NO lo toma
+    _con_docs(monkeypatch, [_doc(1, 7, 13, _suma(7, 13)), _doc(2, 14, 20, _suma(15, 20))])
+    monkeypatch.setattr(svc, "_cierres", lambda: frozenset())
+    f = _fila(svc.build_fila(mes="2026-07", sociedad="DBC", comisionista_id=LIFNR, division_code="H"))
+    ini2 = f[PAGO2]["ini"]
+    nueva = date.fromisoformat(ini2) + timedelta(days=1)
+    with pytest.raises(ErrorCorte) as e:
+        svc.mover_borde(mes="2026-07", key=KEY, pago_id=PAGO2, borde="ini", fecha=nueva, version=0, usuario="ana")
+    assert e.value.codigo == "usa_mover_corte"
+    v = svc.mover_borde(mes="2026-07", key=KEY, pago_id=PAGO2, borde="ini", fecha=nueva, version=0, usuario="ana", suelto=True)
+    assert _fila(v)[PAGO1]["fin"] == f[PAGO1]["fin"] and [h["ini"] for h in v["fila"]["huecos"]] == [ini2]
 
 
 def test_el_cierre_se_toma_del_ultimo_dia_con_cobros_de_todos_los_comisionistas(bq):
