@@ -47,12 +47,27 @@ INSERT INTO `proan-quantrue.D50_AGGREGATE.DBC_comisiones_calculadas_cobro`
 
 WITH
 
-sets AS (
+sets_base AS (
   SELECT
     LTRIM(CAST(MATNR AS STRING), '0') AS matnr_clean,
     ANY_VALUE(SETNAME) AS SETNAME
   FROM `proan-quantrue.D00_SANDBOX.sap_setleaf_comisiones`
   GROUP BY matnr_clean
+),
+
+-- Materiales nuevos de Botana que no están en ningún SET (cliente, 2026-12-03): llevan la tarifa de su producto
+-- semejante (big = big, switch = switch). Probado contra el pago semanal de Botana (semanas de mitad de mes, oct-nov):
+-- 84 de 97 comisionista-semana cuadran ±$1 contra 2 sin esto. Solo entran si el material sigue sin SET en el maestro.
+--   20054 BIG ABUELITA -> BIG_CHO · 20090 BIG DUO FRCRM -> BIG_CHO (BIG_CHO = BIG_VAI en toda la tabla BO)
+--   20191 SW CAKE CREM C/14 -> SWICH
+-- NO se asignan (pendientes con el cliente): 20094 SW CAKE 10 PACK y 20100 SW CAKE CREM C/9 (el pago real no los incluye),
+-- 20144 SORPRESA BNA (sin datos suficientes).
+sets AS (
+  SELECT matnr_clean, SETNAME FROM sets_base
+  UNION ALL
+  SELECT m, s
+  FROM UNNEST([STRUCT('20054' AS m, 'BIG_CHO' AS s), STRUCT('20090', 'BIG_CHO'), STRUCT('20191', 'SWICH')])
+  WHERE m NOT IN (SELECT matnr_clean FROM sets_base WHERE matnr_clean IS NOT NULL)   -- sin NULL: NOT IN con un NULL descarta todo
 ),
 
 -- ==========================================================================
@@ -862,6 +877,8 @@ pago_factura AS (
 --   'oficina sin comisión': oficinas de México (cedis Mexico 1, Mexico 2, Mexico Carlos) y la 0130.
 --   'comisionista de baja': oficinas cuyo único comisionista ya no trabaja en DBC
 --     (Jonathan Espinosa 19603, Irapuato 2; Luis F. Ruiz 20254, Morelia). Incluye su abarrotes.
+--   'Tijuana/Monterrey no comisionan' (cliente, 2026-12-03): oficinas 0240, 0241, 0242 (Tijuana) y 0280, 0281 (Monterrey):
+--     ningún producto genera comisión, en ninguna división.
 --   '4 SKUs sin comisión antes del 22-ago' (cliente, 2026-11): en Botana, los materiales 17126, 17401, 17402 y 17630 no
 --     generan comisión cobrada antes del 22 de agosto de 2026 (el pago semanal de Maribel los excluye; desde el 22 entran
 --     al cálculo normal). Se decide por la fecha de cobro de la factura, igual que el resto de las comisiones cobradas.
@@ -878,6 +895,7 @@ marcado AS (
     CASE
       WHEN t.vkbur = '0130' OR REGEXP_CONTAINS(UPPER(IFNULL(t.cedis, '')), r'^M[EÉ]XICO (1|2|CARLOS)$')
         THEN 'oficina sin comisión'
+      WHEN t.vkbur IN ('0240', '0241', '0242', '0280', '0281') THEN 'Tijuana/Monterrey no comisionan'
       WHEN ob.oficina IS NOT NULL THEN 'comisionista de baja'
       WHEN t.matnr_clean IN ('17126', '17401', '17402', '17630') AND pf.fecha_cobro < DATE '2026-08-22'
         THEN '4 SKUs sin comisión antes del 22-ago'
